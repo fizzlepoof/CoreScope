@@ -87,6 +87,11 @@ async function fixture(run) {
           gate.notify();
           await gate.wait;
         }
+        if (failures.has('queue:' + status)) {
+          const failure = failures.get('queue:' + status);
+          failures.delete('queue:' + status);
+          return send({ error: 'fixture request refused' }, failure);
+        }
         return send({ proposals, total: proposals.length, pendingCount: [...heads.values()].filter(p => p.status === 'pending').length,
           approved: approvedRegions });
       }
@@ -559,7 +564,7 @@ test('an older redaction completion preserves a newer corrected head and current
 }));
 
 test('confirmed head redaction scrubs reopened stale cards before a delayed queue refresh', { timeout: 20000 }, () => fixture(async h => {
-  const { page, a, events } = h;
+  const { page, a, b, events, failures } = h;
   Object.assign(events.get(11)[0], { kind: 'submitted', note: a.note });
   await review(page, '#fixture-a');
   await rows(page).getByText(a.note).waitFor();
@@ -570,12 +575,25 @@ test('confirmed head redaction scrubs reopened stale cards before a delayed queu
   await review(page, '#fixture-b');
   await review(page, '#fixture-a'); // its already-rendered queue card still has r1/raw text
   const queue = h.gate('queue:pending');
+  failures.set('queue:pending', 503);
   response.release();
   await text(page, '#proposal-selected-status', 'revision 2');
+  await queue.entered;
+  const card = page.locator('.proposal-thread-card').filter({ hasText: '#fixture-a' });
+  assert.equal(await card.locator('.proposal-thread-meta').first().textContent(), 'Note redacted.',
+    'the visible stale card is scrubbed as soon as the head mask is acknowledged');
+  assert.equal(await page.locator('.proposal-thread-card').count(), 2, 'redaction leaves the other queue card rendered');
+  const otherCard = page.locator('.proposal-thread-card').filter({ hasText: '#fixture-b' });
+  assert.equal(await otherCard.locator('.proposal-thread-meta').first().textContent(), b.note,
+    'redaction does not scrub another proposal card');
+  assert.equal(await page.locator('#proposal-selected-status').textContent(), 'Reviewing #fixture-a at revision 2 (pending).',
+    'the active A review stays focused on the newly confirmed revision');
+  queue.release();
+  await text(page, '#proposal-queue-status', 'Proposal queue unavailable: fixture request refused');
+  assert.equal(await card.locator('.proposal-thread-meta').first().textContent(), 'Note redacted.',
+    'a failed refresh leaves the already-rendered card safely redacted');
   assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.',
     'the mask is reconciled before a fresh queue response arrives');
-  await queue.entered;
-  queue.release();
   assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.',
     'reopening from a stale card must not restore confirmed head text');
   await text(page, '#proposal-selected-status', 'revision 2');
