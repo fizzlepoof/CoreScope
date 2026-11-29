@@ -261,8 +261,10 @@ func TestCanonicalReopenRespectsPendingCapacity(t *testing.T) {
 	if probeErr != nil {
 		t.Fatalf("seed cap probe: %v", probeErr)
 	}
-	// Paths: seeded thread (rejected below), probe, then fillers. The cap
-	// counts only PENDING rows, so the rejected seed is not in the count.
+	// Pending math: the rejected seed does not count. Probe + fillers reach
+	// exactly the cap while the probe is still pending, which the overflow
+	// probe below pins; rejecting the probe keeps the queue AT the cap, so
+	// the reopen faces a full queue and must be refused.
 	for i := 0; i < pendingCap-1; i++ {
 		name := fmt.Sprintf("#filler %03d", i)
 		if _, fillErr := srv.admin.RecordHashRegionProposal(
@@ -277,6 +279,14 @@ func TestCanonicalReopenRespectsPendingCapacity(t *testing.T) {
 	if _, dropErr := srv.admin.RejectHashRegionProposal(
 		probeOverflow.ProposalID, probeOverflow.Revision, "probe released", 8, "admin-two"); dropErr != nil {
 		t.Fatalf("release the cap probe: %v", dropErr)
+	}
+	// Releasing the probe freed one pending slot; refill it so the queue sits
+	// at exactly the cap when the reopen is attempted. The overflow probe
+	// above already pinned that Record refuses the (cap+1)-th thread, so this
+	// insertion succeeding also proves the queue is genuinely at the bound.
+	if _, refillErr := srv.admin.RecordHashRegionProposal(
+		"#cap-refill", "", "refill", barePolygonA(), "cap-refill"); refillErr != nil {
+		t.Fatalf("refill the freed pending slot: %v", refillErr)
 	}
 
 	reopened := postModeration(t, srv, session, csrf,

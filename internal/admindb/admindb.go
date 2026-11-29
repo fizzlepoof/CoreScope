@@ -1804,6 +1804,36 @@ func (s *Store) ReopenHashRegionProposal(proposalID, expectedRevision, adminID i
 	if head.Revision != expectedRevision {
 		return HashRegionProposal{}, ErrProposalStaleRevision
 	}
+
+	// Reopening re-enters the LIVE candidate set, so the same uniqueness and
+	// capacity invariants Record enforces must be rechecked inside THIS
+	// transaction: while this thread sat rejected an approved region or
+	// another pending thread may have claimed its name, and the pending queue
+	// may have filled to its cap. Skipping these checks lets admins stack
+	// duplicate live candidates for one name or push the queue past its bound
+	// through the moderation door (finding 8).
+	approvedClaim, approvedErr := proposalNameApprovedTx(tx, head.ProposalName)
+	if approvedErr != nil {
+		return HashRegionProposal{}, approvedErr
+	}
+	if approvedClaim {
+		return HashRegionProposal{}, ErrProposalNameTaken
+	}
+	claimant, claimantErr := pendingProposalWithNameTx(tx, head.ProposalName, proposalID)
+	if claimantErr != nil {
+		return HashRegionProposal{}, claimantErr
+	}
+	if claimant > 0 {
+		return HashRegionProposal{}, ErrProposalNameTaken
+	}
+	pending, pendingErr := countPendingProposalsTx(tx)
+	if pendingErr != nil {
+		return HashRegionProposal{}, pendingErr
+	}
+	if pending >= proposalMaxPendingThreads {
+		return HashRegionProposal{}, ErrProposalLimitReached
+	}
+
 	now := proposalNowText()
 	if _, err := tx.Exec(
 		"UPDATE hash_region_proposals SET status = ?, updated_at = ? WHERE id = ?",
