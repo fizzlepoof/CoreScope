@@ -666,6 +666,7 @@
   }
 
   function syncTileLayer() {
+    if (isProposalPage) return;
     var dark = document.documentElement.getAttribute('data-theme') === 'dark';
     var providers = window.MC_TILE_PROVIDERS || {};
     var id = dark && window.MC_getDarkTileProvider ? window.MC_getDarkTileProvider() :
@@ -713,7 +714,7 @@
 
   function initMap() {
     map = L.map('geometry-map', { preferCanvas: true }).setView([35.85, -86.4], 7);
-    syncTileLayer();
+    if (!isProposalPage) syncTileLayer();
     geometryLayer = L.layerGroup().addTo(map);
     vertexLayer = L.layerGroup().addTo(map);
     map.on('click', function (event) {
@@ -749,9 +750,11 @@
     container.addEventListener('pointerup', endFreehand);
     container.addEventListener('pointercancel', endFreehand);
     container.addEventListener('lostpointercapture', endFreehand);
-    window.addEventListener('theme-changed', syncTileLayer);
-    window.addEventListener('mc-tile-provider-changed', syncTileLayer);
-    new MutationObserver(syncTileLayer).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    if (!isProposalPage) {
+      window.addEventListener('theme-changed', syncTileLayer);
+      window.addEventListener('mc-tile-provider-changed', syncTileLayer);
+      new MutationObserver(syncTileLayer).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    }
   }
 
   function polygonOuterCoordinates(geometry) {
