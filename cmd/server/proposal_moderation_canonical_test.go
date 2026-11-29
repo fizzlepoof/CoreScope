@@ -598,3 +598,214 @@ func TestHeadRedactionPreservesReviseCheckpoint(t *testing.T) {
 			rewritten.Revision, headAfter.Revision)
 	}
 }
+
+// ── PRO-1427 finding 6: decided threads and long histories stay usable. ──
+// The queue window lists ONLY pending rows, so a thread an admin approved or
+// rejected vanishes after reload: nobody can inspect its permanent history or
+// reopen it through the real UI. History likewise renders only the first page
+// with no way to ask for the next one, so a thread with more events than fit
+// in a page silently loses its tail. Both reads must become bounded, filtered
+// and paginated: status=all returns pending AND decided threads, and history
+// exposes offset/limit/hasMore so the admin area can keep paging.
+
+func seedDecidedAndPendingThreads(t *testing.T, srv *Server) (int64, int64, *http.Cookie, *http.Cookie) {
+	t.Helper()
+	if err := srv.admin.ReplaceHashRegionDefinitions([]admindb.HashRegionDefinition{
+		{Name: "#coast", Description: "orientation", GeometryJSON: barePolygonB()},
+	}); err != nil {
+		t.Fatalf("seed approved definitions: %v", err)
+	}
+	session, csrf := logModeratorIn(t, srv)
+
+	approvedThread, recordErr := srv.admin.RecordHashRegionProposal(
+		"#decided bay", "#coast", "will be approved", barePolygonA(), "visitor-approved")
+	if recordErr != nil {
+		t.Fatalf("seed approved-candidate thread: %v", recordErr)
+	}
+	approved := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/approve", srv.handleAdminProposalApprove,
+		decisionPayload(approvedThread.ProposalID, approvedThread.Revision))
+	if approved.Code != http.StatusOK {
+		t.Fatalf("approve seeded thread: want 200, got %d: %s", approved.Code, approved.Body.String())
+	}
+
+	rejectedThread, rejectedErr := srv.admin.RecordHashRegionProposal(
+		"#rejected cove", "", "will be rejected", barePolygonA(), "visitor-rejected")
+	if rejectedErr != nil {
+		t.Fatalf("seed rejected-candidate thread: %v", rejectedErr)
+	}
+	rejected := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/reject", srv.handleAdminProposalReject,
+		rejectionPayload(rejectedThread.ProposalID, rejectedThread.Revision, "duplicate boundary"))
+	if rejected.Code != http.StatusOK {
+		t.Fatalf("reject seeded thread: want 200, got %d: %s", rejected.Code, rejected.Body.String())
+	}
+
+	pendingThread, pendingErr := srv.admin.RecordHashRegionProposal(
+		"#still pending", "", "stays in the queue", barePolygonA(), "visitor-pending")
+	if pendingErr != nil {
+		t.Fatalf("seed pending thread: %v", pendingErr)
+	}
+	return approvedThread.ProposalID, pendingThread.ProposalID, session, csrf
+}
+
+func TestDecidedThreadsStayRetrievableThroughTheQueue(t *testing.T) {
+	srv := newTestAdminServer(t)
+	approvedID, pendingID, session, csrf := seedDecidedAndPendingThreads(t, srv)
+
+	pendingOnly := decodeQueuePage(t, getModeration(t, srv, session,
+		"/api/admin/proposals/hash-regions", srv.handleAdminProposalQueue))
+	for _, thread := range pendingOnly.Proposals {
+		if thread.ProposalID == approvedID {
+			t.Fatalf("default window must stay pending-only, got approved thread %d in it", approvedID)
+		}
+	}
+
+	all := decodeQueuePage(t, getModeration(t, srv, session,
+		"/api/admin/proposals/hash-regions?status=all", srv.handleAdminProposalQueue))
+	if all.PendingCount != 1 {
+		t.Errorf("pending count must stay exact under status=all, got %d", all.PendingCount)
+	}
+	if all.Total < 3 {
+		t.Errorf("total must cover decided threads too, got %d", all.Total)
+	}
+	statusByID := map[int64]string{}
+	for _, thread := range all.Proposals {
+		statusByID[thread.ProposalID] = thread.Status
+	}
+	if statusByID[approvedID] != "approved" {
+		t.Errorf("status=all must return the approved thread with its decided status, got %q", statusByID[approvedID])
+	}
+	if statusByID[pendingID] != "pending" {
+		t.Errorf("status=all must still include pending threads, got %q for the pending thread", statusByID[pendingID])
+	}
+
+	rejected := decodeQueuePage(t, getModeration(t, srv, session,
+		"/api/admin/proposals/hash-regions?status=rejected", srv.handleAdminProposalQueue))
+	if len(rejected.Proposals) != 1 || rejected.Proposals[0].Status != "rejected" {
+		t.Fatalf("status=rejected must return exactly the rejected thread(s), got %+v", rejected.Proposals)
+	}
+
+	// The decided thread stays fully operable: its history reads and a reopen
+	// through the registered handler succeeds after the reload.
+	history := getModeration(t, srv, session, historyPath(rejected.Proposals[0].ProposalID),
+		srv.handleAdminProposalHistory)
+	if history.Code != http.StatusOK {
+		t.Fatalf("decided thread history: want 200, got %d: %s", history.Code, history.Body.String())
+	}
+	page := decodeHistoryPage(t, history)
+	if !eventKindPresent(t, page, "submitted") || !eventKindPresent(t, page, "reject") {
+		t.Errorf("decided-thread history must carry submission and decision events, got %+v", page.Events)
+	}
+
+	reopened := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/reopen", srv.handleAdminProposalReopen,
+		decisionPayload(rejected.Proposals[0].ProposalID, rejected.Proposals[0].Revision))
+	if reopened.Code != http.StatusOK {
+		t.Fatalf("reopened decided thread via queue retrieval: want 200, got %d: %s", reopened.Code, reopened.Body.String())
+	}
+}
+
+func TestDecidedThreadQueueWindowIsBoundedAndPaginated(t *testing.T) {
+	srv := newTestAdminServer(t)
+	_, _, session, _ := seedDecidedAndPendingThreads(t, srv)
+
+	first := decodeQueuePage(t, getModeration(t, srv, session,
+		"/api/admin/proposals/hash-regions?status=all&limit=1&offset=0", srv.handleAdminProposalQueue))
+	if len(first.Proposals) != 1 {
+		t.Fatalf("limit=1 must return exactly one thread, got %d", len(first.Proposals))
+	}
+	if first.Limit != 1 || first.Offset != 0 {
+		t.Errorf("page echo must report the bounded window, got limit=%d offset=%d", first.Limit, first.Offset)
+	}
+
+	second := decodeQueuePage(t, getModeration(t, srv, session,
+		"/api/admin/proposals/hash-regions?status=all&limit=1&offset=1", srv.handleAdminProposalQueue))
+	if len(second.Proposals) != 1 {
+		t.Fatalf("offset=1 must yield the next thread, got %d", len(second.Proposals))
+	}
+	if second.Proposals[0].ProposalID == first.Proposals[0].ProposalID {
+		t.Errorf("windows must not repeat a thread: both pages returned %d", second.Proposals[0].ProposalID)
+	}
+
+	last := decodeQueuePage(t, getModeration(t, srv, session,
+		"/api/admin/proposals/hash-regions?status=all&limit=1&offset="+fmt.Sprintf("%d", first.Total), srv.handleAdminProposalQueue))
+	if len(last.Proposals) != 0 {
+		t.Errorf("offset past total must return an empty window, got %+v", last.Proposals)
+	}
+}
+
+func TestHistoryBeyondFirstPageStaysReadableThroughContinuation(t *testing.T) {
+	srv := newTestAdminServer(t)
+	if err := srv.admin.ReplaceHashRegionDefinitions([]admindb.HashRegionDefinition{
+		{Name: "#coast", Description: "orientation", GeometryJSON: barePolygonB()},
+	}); err != nil {
+		t.Fatalf("seed approved definitions: %v", err)
+	}
+	session, _ := logModeratorIn(t, srv)
+
+	// One thread, 105 events: submitted + 104 attributed comments. The store's
+	// page cap is 200 and the handler default is 100, so this thread's tail
+	// already exceeds a whole default page.
+	thread, recordErr := srv.admin.RecordHashRegionProposal(
+		"#chatty bay", "#coast", "long discussion", barePolygonA(), "visitor-chatty")
+	if recordErr != nil {
+		t.Fatalf("seed chatty thread: %v", recordErr)
+	}
+	const commentCount = 104
+	for i := 0; i < commentCount; i++ {
+		comment := fmt.Sprintf("follow-up %d", i+1)
+		if addErr := srv.admin.AddHashRegionProposalComment(
+			thread.ProposalID, thread.Revision, comment, 1, "mod"); addErr != nil {
+			t.Fatalf("seed comment %d: %v", i+1, addErr)
+		}
+	}
+
+	first := decodeHistoryPage(t, getModeration(t, srv, session, historyPath(thread.ProposalID),
+		srv.handleAdminProposalHistory))
+	if first.Total != int64(commentCount)+1 {
+		t.Fatalf("history total must count every permanent event, got %d want %d", first.Total, commentCount+1)
+	}
+	if len(first.Events) != 100 {
+		t.Fatalf("default page must render exactly the bounded default window, got %d events", len(first.Events))
+	}
+	if first.Offset != 0 || first.Limit != 100 {
+		t.Errorf("history page must echo offset/limit, got offset=%d limit=%d", first.Offset, first.Limit)
+	}
+	if first.HasMore == nil || !*first.HasMore {
+		t.Errorf("a page that stops short of total must report hasMore=true, got %v", first.HasMore)
+	}
+
+	next := decodeHistoryPage(t, getModeration(t, srv, session,
+		historyPath(thread.ProposalID)+"?limit=100&offset=100", srv.handleAdminProposalHistory))
+	if len(next.Events) != commentCount+1-100 {
+		t.Fatalf("continuation page must return the remaining tail events, got %d want %d",
+			len(next.Events), commentCount+1-100)
+	}
+	if next.Offset != 100 {
+		t.Errorf("continuation must echo offset=100, got %d", next.Offset)
+	}
+	if next.HasMore == nil || *next.HasMore {
+		t.Errorf("the final continuation page must report hasMore=false, got %v", next.HasMore)
+	}
+
+	// The tail is REAL content: the last seeded comment appears exactly once,
+	// across both pages, with no overlap between windows.
+	seen := map[int64]bool{}
+	for _, event := range append(append([]historyEventView{}, first.Events...), next.Events...) {
+		if seen[event.ProposalEventID] {
+			t.Fatalf("event %d appeared on two history pages", event.ProposalEventID)
+		}
+		seen[event.ProposalEventID] = true
+	}
+	lastComment := fmt.Sprintf("follow-up %d", commentCount)
+	foundTail := false
+	for _, event := range next.Events {
+		if event.Note == lastComment && event.Kind == "comment" && event.ActorLabel == "mod" {
+			foundTail = true
+		}
+	}
+	if !foundTail {
+		t.Errorf("continuation page must carry the newest attributed comment %q, got %+v", lastComment, next.Events)
+	}
+}

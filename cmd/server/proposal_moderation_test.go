@@ -246,6 +246,9 @@ func decodeModerationResult(t *testing.T, w *httptest.ResponseRecorder) moderati
 type historyPageView struct {
 	ProposalID int64              `json:"proposalId"`
 	Total      int64              `json:"total"`
+	Offset     int64              `json:"offset"`
+	Limit      int64              `json:"limit"`
+	HasMore    *bool              `json:"hasMore"`
 	Events     []historyEventView `json:"events"`
 }
 
