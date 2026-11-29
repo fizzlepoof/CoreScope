@@ -173,10 +173,12 @@
   function ensureCountiesLoaded() {
     if (countyData.loaded) return Promise.resolve(true);
     if (countyData.loadingPromise) return countyData.loadingPromise;
+    var generation = loadGeneration;
     countyData.loadingPromise = fetch('/geo/us-counties.geojson').then(function (response) {
       if (!response.ok) throw new Error('county data request failed (' + response.status + ')');
       return response.json();
     }).then(function (collection) {
+      if (generation !== loadGeneration) return false;
       countyFeatures = Array.isArray(collection && collection.features) ? collection.features : [];
       countyByGeoID.clear();
       countyFeatures.forEach(function (feature) {
@@ -188,6 +190,7 @@
       countyData.failed = false;
       return true;
     }).catch(function (error) {
+      if (generation !== loadGeneration) return false;
       countyData.loadingPromise = null;
       countyData.failed = true;
       countyFeatures = [];
@@ -611,12 +614,10 @@
     if (!chooser) return;
     chooser.addEventListener('change', function (event) {
       var files = (event.target && event.target.files) || chooser.files;
-      if (!files || !files.length) {
-        proposalUploadText = '';
-        invalidateReviewedProposal();
-        return;
-      }
       var readSeq = ++proposalUploadReadSeq;
+      proposalUploadText = '';
+      invalidateReviewedProposal();
+      if (!files || !files.length) return;
       var mountGeneration = loadGeneration;
       var reader = new FileReader();
       reader.readAsText(files[0]);
@@ -624,9 +625,11 @@
         if (proposalUploadReadSeq !== readSeq || mountGeneration !== loadGeneration) return;
         var liveFiles = (event.target && event.target.files) || chooser.files;
         if (!liveFiles || liveFiles[0] !== files[0]) return;
+        proposalUploadText = String(reader.result == null ? '' : reader.result);
+        invalidateReviewedProposal();
         if (String(element('propose-paste').value || '').trim()) {
           element('propose-status').textContent =
-            'The pasted GeoJSON stays the candidate: it is newer than the file that just finished loading.';
+            'The pasted GeoJSON stays the candidate: clear it to use another input.';
           return;
         }
         if (countyModeOn && countySelection.length) {
@@ -634,8 +637,6 @@
             'The county selection stays the active candidate: clear it to use the uploaded file instead (inputs are not merged).';
           return;
         }
-        proposalUploadText = String(reader.result == null ? '' : reader.result);
-        invalidateReviewedProposal();
         reviewProposal();
       };
       reader.onerror = function () {
