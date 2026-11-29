@@ -133,6 +133,7 @@ jobs:
         run: |
           set -e
           node tests/unit/test-region-proposal-submit.js
+          node tests/unit/test-region-proposal-lifecycle.js
 
       - name: Admin proposal queue and history UI contracts (PRO-1427)
         run: |
