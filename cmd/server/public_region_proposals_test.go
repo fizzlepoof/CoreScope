@@ -61,6 +61,25 @@ func TestUnwrapPublicGeoJSONStripsFeatureProperties(t *testing.T) {
 	}
 }
 
+func TestPublicProposalGeoJSONRejectsNestedFeatureWrappers(t *testing.T) {
+	feature := `{"type":"Feature","geometry":` + barePolygonA() + `}`
+	nested := `{"type":"Feature","geometry":{"type":"Feature","geometry":` + barePolygonB() + `}}`
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{"standalone", nested},
+		{"collection member", `{"type":"FeatureCollection","features":[` + feature + `,` + nested + `]}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := validatePublicProposalGeometry(json.RawMessage(tt.body))
+			if err == nil {
+				t.Fatal("Feature.geometry must be a geometry, not another Feature")
+			}
+		})
+	}
+}
+
 func TestUnwrapPublicGeoJSONFeatureCollectionMergesMembers(t *testing.T) {
 	one := "{\"type\":\"FeatureCollection\",\"features\":[" +
 		barePolygonA() + "]}"
