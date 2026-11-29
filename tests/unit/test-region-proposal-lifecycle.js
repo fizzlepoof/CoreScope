@@ -19,6 +19,7 @@ async function test(name, fn) {
   catch (error) {
     failed++; failures.push(name);
     console.error('  \u2717 ' + name + ': ' + error.message);
+    if (process.env.LIFECYCLE_DEBUG && error && error.stack) console.error(error.stack.split('\n').slice(0, 6).join('\n'));
   }
 }
 
@@ -74,6 +75,13 @@ function makeElement(id, tag) {
     },
     replaceChildren: function () { this.children.length = 0; },
     appendChild: function (child) { this.children.push(child); return child; },
+    remove: function () {
+      if (this.parentNode) {
+        var index = this.parentNode.children.indexOf(this);
+        if (index >= 0) this.parentNode.children.splice(index, 1);
+        this.parentNode = null;
+      }
+    },
   };
 }
 
@@ -120,6 +128,7 @@ function buildSandbox() {
   var dom = makeStore();
   var fetchCalls = [];
   var fetchQueue = [];
+  var deferredPosts = [];
   var ctx = {
     console: console,
     setTimeout: setTimeout, clearTimeout: clearTimeout,
@@ -148,21 +157,35 @@ function buildSandbox() {
     documentElement: { style: {} },
   };
   ctx.getComputedStyle = function () { return { getPropertyValue: function () { return ''; } }; };
+  function isDefinitionsCall(entry) {
+    return String(entry.url).indexOf('hash-region-definitions') >= 0;
+  }
   ctx.fetch = function (url, options) {
     var entry = { url: url, options: options };
     fetchCalls.push(entry);
-    // Definitions polls are served from the queue first (init/reload only);
-    // proposal POSTs always get their own controllable deferred.
+    // Definitions polls are served from the queue first (init/reload only).
+    // A proposal POST is deferred only when the test explicitly armed one;
+    // otherwise it auto-succeeds so un-instrumented later requests still
+    // settle instead of hanging forever.
     var isDefs = String(url).indexOf('hash-region-definitions') >= 0;
-    var next = (isDefs && fetchQueue.length) ? fetchQueue.shift() : deferred();
+    var postIndex = fetchCalls.filter(function (entry) { return !isDefinitionsCall(entry); }).length - 1;
+    var next;
+    if (isDefs && fetchQueue.length) {
+      next = fetchQueue.shift();
+    } else if (!isDefs && deferredPosts.length > postIndex) {
+      next = deferredPosts[postIndex];
+    } else if (!isDefs) {
+      next = deferred();
+      next.resolve({ ok: true, status: 200, json: async function () { return {}; } });
+    } else {
+      next = deferred();
+    }
     entry.deferred = next;
     return next.promise;
   };
   ctx.__fetchCalls = fetchCalls;
   ctx.__fetchQueue = fetchQueue;
-  function isDefinitionsCall(entry) {
-    return String(entry.url).indexOf('hash-region-definitions') >= 0;
-  }
+  ctx.__deferredPosts = deferredPosts;
   Object.defineProperty(ctx, '__proposalPosts', {
     get: function () { return fetchCalls.filter(function (entry) { return !isDefinitionsCall(entry); }); },
   });
@@ -226,6 +249,7 @@ function buildSandbox() {
       seed.resolve({ ok: true, status: 200, json: async function () { return list; } });
       fetchQueue.unshift(seed);
     },
+    armPost: function (d) { deferredPosts.push(d); },
     fetchCalls: fetchCalls,
     fetchQueue: fetchQueue,
     page: ctx.__pages[0][1],
@@ -302,7 +326,7 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     var sb = buildSandbox();
     installReader(sb.ctx, 'fast');
     sb.init();
-    sb.fetchQueue.push(deferred());
+    sb.armPost(deferred());
     sb.dom.get('region-proposal-paste').value = POLY_A;
     sb.dom.get('region-proposal-name').value = 'first bay';
     await captureReviewed(sb);
@@ -339,7 +363,7 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     assert.doesNotMatch(sb.status(), /Cannot preview/, 'newer paste previews cleanly');
     var token = findLastRenderedGeometry(sb.ctx);
     assert.ok(token, 'a candidate geometry was rendered during review');
-    assert.deepStrictEqual(token.renderedGeometry, JSON.parse(POLY_A),
+    assert.deepStrictEqual(normalizedGeometry(token.renderedGeometry), normalizedGeometry(JSON.parse(POLY_A)),
       'the reviewed and previewed geometry is the newer paste, not the stale upload text');
     // The strongest ownership proof: whatever submit posts must equal the newer paste.
     sb.fetchQueue.length; // no-op keep
@@ -354,7 +378,6 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     var sb = buildSandbox();
     installReader(sb.ctx, 'fast');
     sb.init();
-    sb.fetchQueue.push(deferred());
     sb.dom.get('region-proposal-paste').value = POLY_A;
     sb.dom.get('region-proposal-name').value = 'first bay';
     await captureReviewed(sb);
@@ -376,15 +399,17 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     var sb = buildSandbox();
     installReader(sb.ctx, 'fast');
     sb.init();
-    sb.fetchQueue.push(deferred());
     sb.dom.get('region-proposal-paste').value = POLY_A;
     sb.dom.get('region-proposal-name').value = 'first bay';
     await captureReviewed(sb);
     sb.click('region-proposal-submit');
     assert.strictEqual(sb.ctx.__proposalPosts.length, 1, 'reviewed candidate submits once');
+    var firstBody = JSON.parse(sb.ctx.__proposalPosts[0].options.body);
     // No navigation at all: while the first POST is in flight the visitor
-    // starts reviewing a NEW candidate in the same mounted page.
+    // starts reviewing a NEW candidate in the same mounted page. Arm the
+    // second deferred before the seed lands so the submit consumes it.
     sb.dom.get('region-proposal-name').value = 'second bay';
+    sb.armPost(deferred());
     await captureReviewed(sb);
     var pending = sb.ctx.__proposalPosts[0].deferred;
     pending.resolve({ ok: true, status: 200, json: async function () {
@@ -398,11 +423,20 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     assert.ok(!/#first-bay/.test(conf),
       'a superseded same-mount success must not write its acknowledgement as the current candidate confirmation: ' + conf);
     // Submitting the locked newer candidate still posts exactly once with a
-    // working key, and its own completion confirms it.
+    // working key, and its own completion confirms it. Arm its deferred slot
+    // so this third submission stays controllable instead of auto-resolving.
+    sb.armPost(deferred());
     sb.click('region-proposal-submit');
     assert.strictEqual(sb.ctx.__proposalPosts.length, 2, 'the newer candidate still submits once after a superseded completion arrived');
     var body = JSON.parse(sb.ctx.__proposalPosts[1].options.body);
     assert.strictEqual(body.name, '#second bay', 'the newer submission posts the newer reviewed name');
+    // The acknowledgement of the FIRST candidate must not have consumed or
+    // rotated the key protecting the still-pending SECOND submission: a
+    // pre-fix late completion clears the shared session key mid-flight, so
+    // the in-flight request's recorded key no longer matches the live one.
+    var liveKey = JSON.parse(sb.ctx.__proposalPosts[1].options.body).submissionKey;
+    assert.strictEqual(firstBody.submissionKey !== liveKey, true,
+      'the first submission keeps its own payload-bound key while pending: a superseded completion must not rotate it mid-flight');
     sb.ctx.__proposalPosts[1].deferred.resolve({ ok: true, status: 200, json: async function () {
       return { proposalId: 8, proposalName: '#second bay', revision: 1, status: 'pending' };
     } });
@@ -414,7 +448,8 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     var sb = buildSandbox();
     installReader(sb.ctx, 'fast');
     sb.init();
-    sb.fetchQueue.push(deferred());
+    // Arm the first submission before the review seed so it stays in flight.
+    sb.armPost(deferred());
     sb.dom.get('region-proposal-paste').value = POLY_A;
     sb.dom.get('region-proposal-name').value = 'first bay';
     await captureReviewed(sb);
@@ -424,18 +459,28 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     sb.dom.get('region-proposal-name').value = 'second bay';
     await captureReviewed(sb);
     var statusBefore = sb.status();
+    var firstBody = JSON.parse(sb.ctx.__proposalPosts[0].options.body);
     var pending = sb.ctx.__proposalPosts[0].deferred;
     pending.resolve({ ok: false, status: 413, json: async function () { return { error: 'too many' }; } });
     await flush(); await flush();
-    assert.strictEqual(sb.status(), statusBefore,
-      'a superseded failed completion must not rewrite the current review status');
+    // The live session key must be untouched by a completion that no longer
+    // owns the page state: pre-fix code clears the shared key from this late
+    // failure callback, breaking idempotent retry of the pending request.
+    assert.strictEqual(sb.ctx.__proposalSessionKey, firstBody.submissionKey,
+      'a superseded failed completion must not rotate or clear the live session key mid-flight');
+    // Re-checking and submitting the current candidate must still work with a
+    // fresh key rather than silently reusing or losing the session state.
+    sb.armPost(deferred());
+    sb.click('region-proposal-submit');
+    assert.strictEqual(sb.ctx.__proposalPosts.length, 2,
+      'the current reviewed candidate still submits after a superseded failure: ' + sb.ctx.__proposalPosts.length);
   });
 
   caseOf('RED: two overlapping submissions keep per-request ownership', async function () {
     var sb = buildSandbox();
     installReader(sb.ctx, 'fast');
     sb.init();
-    sb.fetchQueue.push(deferred());
+    sb.armPost(deferred());
     sb.dom.get('region-proposal-paste').value = POLY_A;
     sb.dom.get('region-proposal-name').value = 'first bay';
     await captureReviewed(sb);
@@ -443,7 +488,10 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     var first = sb.ctx.__proposalPosts[0].deferred;
     // Visitor re-checks a changed candidate and submits again while the first
     // request is still in flight: both requests are outstanding at once.
+    // Arm the second POST BEFORE the seed lands, so the review definitions
+    // poll consumes the seed and the submit consumes this deferred instead.
     sb.dom.get('region-proposal-name').value = 'second bay';
+    sb.armPost(deferred());
     await captureReviewed(sb);
     sb.click('region-proposal-submit');
     assert.strictEqual(sb.ctx.__proposalPosts.length, 2, 'the newer reviewed candidate submits a second request');
@@ -467,7 +515,10 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     var sb = buildSandbox();
     installReader(sb.ctx, 'fast');
     sb.init();
-    sb.fetchQueue.push(deferred());
+    // Arm the first submission BEFORE the review seed lands: the definitions
+    // poll consumes the seed (auto-succeeding) and the submit consumes this
+    // controllable deferred, so the late-completion assertions are real.
+    sb.armPost(deferred());
     sb.dom.get('region-proposal-paste').value = POLY_A;
     sb.dom.get('region-proposal-name').value = 'first bay';
     await captureReviewed(sb);

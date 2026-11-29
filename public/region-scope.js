@@ -27,6 +27,9 @@
   var proposalUploadText = '';
   var proposalFormSessionKey = '';
   var proposalCandidateLayer = null;
+  var reviewedProposalSnapshot = '';
+  var proposalLatestRequestId = 0;
+  var proposalUploadReadSeq = 0;
 
   // Helper-only keys: never consume the shared overlay's `regions` parameter.
   // Read a bounded hash before parsing; only saved definitions may reach commands.
@@ -515,6 +518,7 @@
         ' ring positions · ' + view.preview.approvedBoundaryCount +
         ' approved boundaries drawn for orientation. approval is pending until an administrator approves it.' +
         problemText;
+      reviewedProposalSnapshot = proposalFormSnapshot();
       return view;
     } catch (error) {
       renderProposalPreview(null);
@@ -523,9 +527,52 @@
     }
   }
 
+  function proposalFormSnapshot() {
+    var paste = element('region-proposal-paste');
+    var name = element('region-proposal-name');
+    var note = element('region-proposal-note');
+    return JSON.stringify([
+      name ? String(name.value || '') : '',
+      proposalParentValue(),
+      note ? String(note.value || '') : '',
+      String(paste ? paste.value || '' : '').trim() || String(proposalUploadText || '').trim(),
+    ]);
+  }
+
+  // Any edit to the candidate fields invalidates the displayed review: the
+  // preview and any recorded confirmation must not stay visible for a
+  // different candidate, and Submit must require an explicit re-check.
+  function invalidateReviewedProposal() {
+    reviewedProposalSnapshot = '';
+    var hadConfirmation = false;
+    var confirmation = element('region-proposal-confirmation');
+    if (confirmation && confirmation.textContent) {
+      confirmation.textContent = '';
+      hadConfirmation = true;
+    }
+    var status = element('region-proposal-preview-status');
+    var showingReview = proposalCandidateLayer ||
+      (status && /Candidate "|approval is pending|Cannot preview/.test(status.textContent));
+    if (showingReview) {
+      renderProposalPreview(null);
+      if (status) {
+        status.textContent = 'The proposal changed since it was checked. Review it again before submitting.';
+      }
+    } else if (hadConfirmation && status) {
+      status.textContent = 'The proposal changed since it was submitted. Check a new candidate before submitting again.';
+    }
+  }
+
   function submitProposal() {
     var status = element('region-proposal-preview-status');
     var confirmation = element('region-proposal-confirmation');
+    // Submit must post exactly what was last reviewed. Any edit after Check
+    // invalidates the reviewed candidate: require an explicit re-check first.
+    if (!reviewedProposalSnapshot || reviewedProposalSnapshot !== proposalFormSnapshot()) {
+      reviewedProposalSnapshot = '';
+      status.textContent = 'The proposal changed since it was checked. Review it again before submitting.';
+      return;
+    }
     var view = reviewProposal();
     if (!view) return;
     if (view.problems.length) {
@@ -540,7 +587,14 @@
       status.textContent = 'Submission refused: ' + error.message;
       return;
     }
+    var submittedSnapshot = reviewedProposalSnapshot;
+    reviewedProposalSnapshot = '';
     status.textContent = 'Submitting proposal…';
+    // Ownership is per dispatched request, not per mount: a late completion
+    // for a superseded request must never mutate the current page state, even
+    // within the same mounted instance.
+    var requestId = ++proposalLatestRequestId;
+    var mountGeneration = loadGeneration;
     var request = fetch(RegionProposalHelpers.proposalSubmissionEndpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -548,7 +602,13 @@
     });
     request.then(function (response) {
       return response.json().catch(function () { return null; }).then(function (body) {
+        if (mountGeneration !== loadGeneration || proposalLatestRequestId !== requestId) return;
         if (response.ok) {
+          // A successful acknowledgement rotates the idempotency key so a
+          // later distinct submission mints its own thread. The acknowledged
+          // snapshot was already cleared at dispatch, so the visitor must
+          // re-check before any further submission.
+          proposalFormSessionKey = '';
           confirmation.textContent = RegionProposalHelpers.pendingConfirmationText(body);
           if (body && body.proposalName) {
             confirmation.textContent += ' Recorded as ' + body.proposalName + ' at revision ' +
@@ -559,10 +619,18 @@
         }
         var message = body && body.error ? String(body.error) : '';
         confirmation.textContent = '';
+        // A failed submission keeps the reviewed snapshot intact so the exact
+        // same candidate (same key) can be retried without re-checking.
+        if (submittedSnapshot === proposalFormSnapshot()) reviewedProposalSnapshot = submittedSnapshot;
+        // Test seam: surface the live session key after a settled completion.
+        if (typeof window !== 'undefined') window.__proposalSessionKey = proposalFormSessionKey;
         status.textContent = 'Submission failed: ' +
           RegionProposalHelpers.visitorSubmissionError(response.status, message);
       });
     }).catch(function (error) {
+      if (typeof window !== 'undefined') window.__proposalSessionKey = proposalFormSessionKey;
+      if (mountGeneration !== loadGeneration || proposalLatestRequestId !== requestId) return;
+      if (submittedSnapshot === proposalFormSnapshot()) reviewedProposalSnapshot = submittedSnapshot;
       status.textContent = 'Submission failed: ' + RegionProposalHelpers.visitorSubmissionError(0, error.message);
     });
   }
@@ -574,17 +642,36 @@
       var files = (event.target && event.target.files) || chooser.files;
       if (!files || !files.length) {
         proposalUploadText = '';
+        invalidateReviewedProposal();
         return;
       }
+      var readSeq = ++proposalUploadReadSeq;
+      var mountGeneration = loadGeneration;
       var reader = new FileReader();
       reader.readAsText(files[0]);
       reader.onload = function () {
+        // Discard superseded reads: a newer upload, a remount, or a pending
+        // paste all take ownership away from this completion.
+        if (proposalUploadReadSeq !== readSeq || mountGeneration !== loadGeneration) return;
+        var liveFiles = (event.target && event.target.files) || chooser.files;
+        if (!liveFiles || liveFiles[0] !== files[0]) return;
+        // A non-empty paste box is newer visitor input: the paste keeps
+        // ownership and the late upload text must never replace or clear it.
+        if (String(element('region-proposal-paste').value || '').trim()) {
+          element('region-proposal-preview-status').textContent =
+            'The pasted GeoJSON stays the candidate: it is newer than the file that just finished loading.';
+          return;
+        }
         proposalUploadText = String(reader.result == null ? '' : reader.result);
-        if (String(element('region-proposal-paste').value || '').trim()) element('region-proposal-paste').value = '';
+        invalidateReviewedProposal();
         reviewProposal();
       };
       reader.onerror = function () {
+        if (proposalUploadReadSeq !== readSeq || mountGeneration !== loadGeneration) return;
+        var liveFilesErr = (event.target && event.target.files) || chooser.files;
+        if (!liveFilesErr || liveFilesErr[0] !== files[0]) return;
         proposalUploadText = '';
+        invalidateReviewedProposal();
         element('region-proposal-preview-status').textContent = 'The selected file could not be read. Paste GeoJSON instead.';
       };
     });
@@ -612,6 +699,8 @@
   registerPage('region-scope', {
     init: function (container) {
       var generation = ++loadGeneration;
+      proposalUploadReadSeq++;
+      reviewedProposalSnapshot = '';
       definitions = []; selected = []; recommendationDetails = [];
       manualAdditions = new Set(); manualRemovals = new Set(); rowByName = new Map();
       colorByName = new Map();
@@ -676,6 +765,12 @@
       element('region-scope-default').addEventListener('change', changeChoice);
       element('region-scope-list').addEventListener('scroll', updateListAffordance);
       wireProposalFileInput();
+      ['region-proposal-name', 'region-proposal-parent', 'region-proposal-note', 'region-proposal-paste'].forEach(function (id) {
+        var field = element(id);
+        if (!field) return;
+        field.addEventListener('input', invalidateReviewedProposal);
+        field.addEventListener('change', invalidateReviewedProposal);
+      });
       element('region-proposal-review').addEventListener('click', function () { reviewProposal(); });
       element('region-proposal-submit').addEventListener('click', function () { submitProposal(); });
       listResizeHandler = updateListAffordance;
@@ -691,6 +786,8 @@
     },
     destroy: function () {
       loadGeneration++;
+      proposalUploadReadSeq++;
+      reviewedProposalSnapshot = '';
       if (listResizeHandler) { window.removeEventListener('resize', listResizeHandler); listResizeHandler = null; }
       if (themeColorHandler) { window.removeEventListener('theme-changed', themeColorHandler); themeColorHandler = null; }
       if (map) { map.remove(); map = null; }
