@@ -176,6 +176,34 @@ func TestHashRegionProposalSchemaMigratesLegacyAdminDB(t *testing.T) {
 	}
 }
 
+func TestRecordHashRegionProposalFirstReceiptIgnoresChangedHead(t *testing.T) {
+	store := openTestStore(t)
+	_, err := store.db.Exec(`CREATE TRIGGER mutate_proposal_head AFTER INSERT ON hash_region_proposal_events
+		WHEN NEW.kind = 'submitted' BEGIN
+		UPDATE hash_region_proposals SET name = '#changed', revision = 2, status = 'rejected' WHERE id = NEW.proposal_id;
+		END`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.RecordHashRegionProposal("#original", "", proposalNote, proposalGeometry, "receipt-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ProposalName != "#original" || got.Revision != 1 || got.Status != "pending" {
+		t.Fatalf("first receipt reflects mutable head: %+v", got)
+	}
+}
+
+func TestRecordHashRegionProposalReceiptLookupError(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.db.Exec("DROP TABLE hash_region_proposal_events"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHashRegionProposal("#original", "", proposalNote, proposalGeometry, "receipt-key"); err == nil {
+		t.Fatal("receipt lookup failure must not create a proposal")
+	}
+}
+
 func TestRecordHashRegionProposalKeepsOriginalSubmission(t *testing.T) {
 	store := openTestStore(t)
 	seedApprovedRegion(t, store)
