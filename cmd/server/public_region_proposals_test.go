@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -35,6 +34,10 @@ func polygonRingC() string {
 
 func barePolygonA() string {
 	return "{\"type\":\"Polygon\",\"coordinates\":" + polygonRingA() + "}"
+}
+
+func barePolygonB() string {
+	return "{\"type\":\"Polygon\",\"coordinates\":" + polygonRingB() + "}"
 }
 
 func TestUnwrapPublicGeoJSONStripsFeatureProperties(t *testing.T) {
@@ -196,7 +199,7 @@ func TestPublicProposalRecordKeepsQueueSeparateFromApproved(t *testing.T) {
 	if countErr != nil || pendingCount != 1 {
 		t.Errorf("pending queue count: %v", countErr)
 	}
-	queue, queueErr := store.ListPendingHashRegionProposals(0, 10)
+	queue, queueErr := store.ListPendingHashRegionProposals(10, 0)
 	if queueErr != nil || len(queue) != 1 {
 		t.Errorf("pending queue page: %v", queueErr)
 	}
@@ -277,7 +280,7 @@ func TestHandlePublicProposalSubmissionPastesBoundary(t *testing.T) {
 	if listErr != nil || len(approved) != 0 {
 		t.Errorf("pending leaked into approved set: %v", listErr)
 	}
-	queue, queueErr := store.ListPendingHashRegionProposals(0, 10)
+	queue, queueErr := store.ListPendingHashRegionProposals(10, 0)
 	if queueErr != nil || len(queue) != 1 || queue[0].ProposalName != "#new bay" {
 		t.Errorf("pending queue page: %v", queueErr)
 	}
@@ -295,7 +298,7 @@ func TestHandlePublicProposalSubmissionUploadStripsProperties(t *testing.T) {
 		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
 	}
 	store := srv.admin
-	queue, queueErr := store.ListPendingHashRegionProposals(0, 10)
+	queue, queueErr := store.ListPendingHashRegionProposals(10, 0)
 	if queueErr != nil || len(queue) != 1 {
 		t.Fatalf("pending queue: %v", queueErr)
 	}
