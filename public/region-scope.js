@@ -345,7 +345,7 @@
   }
 
   function initMap() {
-    map = L.map('region-scope-map', { preferCanvas: true }).setView([35.85, -86.4], 7);
+    map = L.map('region-scope-map').setView([35.85, -86.4], 7);
     if (typeof window._applyTilesToNodeMap === 'function') {
       window._applyTilesToNodeMap(map);
     } else {
