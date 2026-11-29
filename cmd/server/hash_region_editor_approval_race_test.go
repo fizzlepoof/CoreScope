@@ -232,12 +232,18 @@ func TestQueueReadbackAfterApprovalConflictCarriesFreshSaveRevision(t *testing.T
 
 	// The refreshed token is usable immediately: a PUT composed from it lands
 	// instead of conflicting again, so the conflict path never traps the page.
+	// Compose the ordinary save from the APPROVED set the queue readback just
+	// exposed (boundaries are never dropped — they are the editor's own
+	// orientation map) plus the refreshed token.
 	recovered := struct {
 		HashRegionDefinitions []hashRegionDefinitionPayload `json:"hashRegionDefinitions"`
 		SaveRevision          int64                         `json:"saveRevision"`
 	}{
-		HashRegionDefinitions: []hashRegionDefinitionPayload{{Name: "#coast"}},
-		SaveRevision:          *refreshed.SaveRevision,
+		HashRegionDefinitions: []hashRegionDefinitionPayload{
+			{Name: "#coast"},
+			{Name: "#new bay", ParentName: "#coast"},
+		},
+		SaveRevision: *refreshed.SaveRevision,
 	}
 	encoded, encErr := json.Marshal(recovered)
 	if encErr != nil {

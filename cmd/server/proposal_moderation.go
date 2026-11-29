@@ -77,6 +77,13 @@ type adminProposalQueuePage struct {
 	HasMore      bool                        `json:"hasMore"`
 	Proposals    []adminProposalThreadView   `json:"proposals"`
 	Approved     []adminProposalBoundaryView `json:"approved"`
+	// SaveRevision is the current hash_regions publish token (finding 9).
+	// The one-page review UI shares its editor snapshot with this queue
+	// poll, so after any publish — typically an approval — the page can
+	// refresh its optimistic-concurrency token from the response it already
+	// receives instead of silently holding a stale snapshot that would
+	// conflict (or worse, blind-replace) on the next ordinary save.
+	SaveRevision int64 `json:"saveRevision"`
 }
 
 // adminProposalThreadView is one queued candidate as the store holds it: the
@@ -368,6 +375,11 @@ func (s *Server) handleAdminProposalQueue(w http.ResponseWriter, r *http.Request
 	for _, boundary := range boundaries {
 		approved = append(approved, moderationBoundaryView(boundary))
 	}
+	saveRevision, revisionErr := s.admin.GetHashRegionsSaveRevision()
+	if revisionErr != nil {
+		proposalStoreFailure(w, revisionErr)
+		return
+	}
 	writeJSON(w, adminProposalQueuePage{
 		PendingCount: pendingCount,
 		Total:        total,
@@ -377,6 +389,7 @@ func (s *Server) handleAdminProposalQueue(w http.ResponseWriter, r *http.Request
 		HasMore:      offset+int64(len(threads)) < total,
 		Proposals:    threads,
 		Approved:     approved,
+		SaveRevision: saveRevision,
 	})
 }
 
