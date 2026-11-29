@@ -7043,6 +7043,42 @@
       ]
     },
     {
+      "path": "tests/e2e/test-propose-hash-region-e2e.js",
+      "suite": "e2e",
+      "command": [
+        "node",
+        "tests/e2e/test-propose-hash-region-e2e.js"
+      ],
+      "requirements": {
+        "environment": [
+          {
+            "name": "BASE_URL",
+            "required": false,
+            "description": "CoreScope server URL; the test provides a localhost default when unset"
+          },
+          {
+            "name": "CHROMIUM_PATH",
+            "required": false,
+            "description": "system Chromium executable override; bundled Playwright Chromium is used when unset"
+          }
+        ],
+        "flags": []
+      },
+      "status": "dormant",
+      "statusEvidence": [
+        {
+          "source": "inventory audit",
+          "detail": "not listed in package.json, test-all.sh, .github/workflows/deploy.yml, AGENTS.md, or README.md"
+        }
+      ],
+      "classificationEvidence": [
+        {
+          "source": "tests/e2e/test-propose-hash-region-e2e.js",
+          "detail": "imports Playwright browser automation and exercises Propose a Hash Region page including county picker, state filter, same-named county disambiguation, selection lifecycle, and preview invalidation"
+        }
+      ]
+    },
+    {
       "path": "tests/unit/test-region-scope-helper.js",
       "suite": "unit",
       "command": [

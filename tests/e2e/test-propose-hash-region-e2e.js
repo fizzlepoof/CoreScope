@@ -14,9 +14,18 @@ const { chromium } = require('playwright');
 const root = path.join(__dirname, '..', '..', 'public');
 const PORT = 18932;
 
-// Minimal API mock — serves definitions and handles proposal POST
+// Minimal API mock — serves definitions, county data, and handles proposal POST
 const definitions = [
   { name: '#test-region', color: '#12abef', description: 'Test region', geometry: { type: 'Polygon', coordinates: [[[-90, 34], [-81, 34], [-81, 37], [-90, 37], [-90, 34]]] } },
+];
+
+// Small county dataset for testing — includes same-named counties in different states.
+var countyFeatures = [
+  { type: 'Feature', properties: { GEOID: '47057', STUSPS: 'TN', NAME: 'Franklin', NAMELSAD: 'Franklin County' }, geometry: { type: 'Polygon', coordinates: [[[-87.5, 35.2], [-87.3, 35.2], [-87.3, 35.4], [-87.5, 35.4], [-87.5, 35.2]]] } },
+  { type: 'Feature', properties: { GEOID: '47037', STUSPS: 'TN', NAME: 'Davidson', NAMELSAD: 'Davidson County' }, geometry: { type: 'Polygon', coordinates: [[[-87.1, 35.9], [-86.6, 35.9], [-86.6, 36.2], [-87.1, 36.2], [-87.1, 35.9]]] } },
+  { type: 'Feature', properties: { GEOID: '21057', STUSPS: 'KY', NAME: 'Franklin', NAMELSAD: 'Franklin County' }, geometry: { type: 'Polygon', coordinates: [[[-84.9, 37.7], [-84.7, 37.7], [-84.7, 37.9], [-84.9, 37.9], [-84.9, 37.7]]] } },
+  { type: 'Feature', properties: { GEOID: '21089', STUSPS: 'KY', NAME: 'Jefferson', NAMELSAD: 'Jefferson County' }, geometry: { type: 'Polygon', coordinates: [[[-85.9, 37.9], [-85.5, 37.9], [-85.5, 38.2], [-85.9, 38.2], [-85.9, 37.9]]] } },
+  { type: 'Feature', properties: { GEOID: '39049', STUSPS: 'OH', NAME: 'Franklin', NAMELSAD: 'Franklin County' }, geometry: { type: 'Polygon', coordinates: [[[-83.4, 39.9], [-83.0, 39.9], [-83.0, 40.1], [-83.4, 40.1], [-83.4, 39.9]]] } },
 ];
 
 let proposalPosts = [];
@@ -31,6 +40,9 @@ const server = http.createServer((request, response) => {
     return response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
       map: { tiles: { lightDefault: 'osm-standard', darkDefault: 'osm-dark', providers: { carto: { enabled: false }, osm: { enabled: true } } } },
     }));
+  }
+  if (url.pathname === '/geo/us-counties.geojson') {
+    return response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ type: 'FeatureCollection', features: countyFeatures }));
   }
   if (url.pathname === '/api/proposals/hash-regions' && request.method === 'POST') {
     let body = '';
@@ -92,6 +104,8 @@ async function run() {
         await runMobileTests(mobilePage);
         await runProposalSubmissionTest(desktopPage);
         await runNoDuplicateFormTest(desktopPage);
+        await runCountyPickerTests(desktopPage);
+        await runCountyVsUploadTests(desktopPage);
 
         await browser.close();
       } finally {
@@ -100,6 +114,135 @@ async function run() {
       }
     });
   });
+}
+
+async function runCountyPickerTests(page) {
+  console.log('\n=== County Picker (Desktop 1280x800) ===');
+
+  await page.goto(`http://localhost:${PORT}/#/tools/propose-hash-region`);
+  await page.waitForSelector('.propose-page', { timeout: 5000 });
+
+  // Test: County mode button exists and is not active initially
+  var countyBtn = await page.$('#propose-county-mode');
+  assert.ok(countyBtn, 'county mode button exists');
+  var btnPressed = await page.$eval('#propose-county-mode', el => el.getAttribute('aria-pressed'));
+  assert.strictEqual(btnPressed, 'false', 'county mode button is not active initially');
+
+  // Test: Click county mode button — picker should appear
+  await page.click('#propose-county-mode');
+  await page.waitForTimeout(500); // allow county data fetch + render
+  var pickerVisible = await page.$eval('#propose-county-picker', el => el.hidden === false);
+  assert.ok(pickerVisible, 'county picker is visible after clicking mode button');
+
+  // Test: State filter buttons appear
+  var stateButtons = await page.$$('.propose-county-state');
+  assert.ok(stateButtons.length >= 3, 'state filter buttons appear (TN, KY, OH)');
+
+  // Test: Select TN state filter — county list should show TN counties
+  await page.click('[data-county-state="TN"]');
+  await page.waitForTimeout(200);
+  var tnRows = await page.$$('.propose-county-row');
+  assert.ok(tnRows.length >= 2, 'TN filter shows at least 2 counties');
+
+  // Test: Select KY state filter — county list should show KY counties
+  await page.click('[data-county-state="KY"]');
+  await page.waitForTimeout(200);
+  var kyRows = await page.$$('.propose-county-row');
+  assert.ok(kyRows.length >= 2, 'KY filter shows at least 2 counties');
+
+  // Test: Select counties — check Franklin TN and Franklin KY (same name, different state)
+  // Franklin TN has GEOID 47057, Franklin KY has GEOID 21057
+  var franklinTNCheckbox = await page.$('#propose-county-47057');
+  assert.ok(franklinTNCheckbox, 'Franklin TN checkbox exists');
+  var franklinKYCheckbox = await page.$('#propose-county-21057');
+  assert.ok(franklinKYCheckbox, 'Franklin KY checkbox exists');
+
+  // Select Franklin TN
+  await page.click('#propose-county-47057');
+  await page.waitForTimeout(100);
+  var selectionStatus = await page.$eval('#propose-county-selection', el => el.textContent);
+  assert.ok(selectionStatus.includes('1 county'), 'selection status shows 1 county after selecting Franklin TN');
+
+  // Select Franklin KY (same name, different state)
+  await page.click('#propose-county-21057');
+  await page.waitForTimeout(100);
+  selectionStatus = await page.$eval('#propose-county-selection', el => el.textContent);
+  assert.ok(selectionStatus.includes('2 counties'), 'selection status shows 2 counties after selecting Franklin KY');
+
+  // Test: Selection row highlights as selected
+  var selectedRows = await page.$$('.propose-county-row.is-selected');
+  assert.ok(selectedRows.length >= 2, 'selected county rows have is-selected class');
+
+  // Test: Clear county selection
+  await page.click('#propose-county-clear');
+  await page.waitForTimeout(100);
+  var clearedStatus = await page.$eval('#propose-county-selection', el => el.textContent);
+  assert.ok(!clearedStatus.includes('Selected'), 'clear button resets selection status');
+  var clearedSelectedRows = await page.$$('.propose-county-row.is-selected');
+  assert.strictEqual(clearedSelectedRows.length, 0, 'clear removes all is-selected classes');
+
+  // Test: Re-select counties and verify preview invalidation
+  await page.click('#propose-county-47057');
+  await page.waitForTimeout(100);
+  await page.click('#propose-county-21057');
+  await page.waitForTimeout(100);
+
+  // Preview should be invalidated (submit disabled)
+  var submitDisabled = await page.$eval('#propose-submit', el => el.disabled);
+  assert.strictEqual(submitDisabled, true, 'submit is disabled after county selection (stale preview)');
+
+  // Test: Preview with county selection
+  await page.click('#propose-review');
+  await page.waitForTimeout(300);
+  var statusAfterReview = await page.$eval('#propose-status', el => el.textContent);
+  assert.ok(statusAfterReview.includes('Candidate'), 'review shows candidate info for county selection');
+  var submitEnabled = await page.$eval('#propose-submit', el => el.disabled);
+  assert.strictEqual(submitEnabled, false, 'submit is enabled after reviewing county selection');
+
+  // Test: Switching state filter keeps selection
+  await page.click('[data-county-state="OH"]');
+  await page.waitForTimeout(200);
+  var selectionAfterFilter = await page.$eval('#propose-county-selection', el => el.textContent);
+  assert.ok(selectionAfterFilter.includes('2 counties'), 'selection persists after state filter change');
+
+  // Test: County selection invalidates reviewed proposal when changed
+  await page.click('#propose-county-47057'); // uncheck Franklin TN
+  await page.waitForTimeout(100);
+  submitDisabled = await page.$eval('#propose-submit', el => el.disabled);
+  assert.strictEqual(submitDisabled, true, 'submit disabled after county removal invalidates preview');
+}
+
+async function runCountyVsUploadTests(page) {
+  console.log('\n=== County vs Upload/Paste (Desktop 1280x800) ===');
+
+  await page.goto(`http://localhost:${PORT}/#/tools/propose-hash-region`);
+  await page.waitForSelector('.propose-page', { timeout: 5000 });
+
+  // Test: Upload/paste still work without county mode
+  await page.fill('#propose-name', '#upload-test');
+  await page.fill('#propose-paste', JSON.stringify({
+    type: 'Polygon',
+    coordinates: [[[0, 0], [0.02, 0], [0.02, 0.02], [0, 0.02], [0, 0]]],
+  }));
+  await page.click('#propose-review');
+  await page.waitForTimeout(200);
+  var status1 = await page.$eval('#propose-status', el => el.textContent);
+  assert.ok(status1.includes('#upload-test'), 'paste GeoJSON works without county mode');
+  var submit1 = await page.$eval('#propose-submit', el => el.disabled);
+  assert.strictEqual(submit1, false, 'submit enabled after paste preview');
+
+  // Test: County mode does not discard paste content
+  await page.click('#propose-county-mode');
+  await page.waitForTimeout(500);
+  var pasteValue = await page.$eval('#propose-paste', el => el.value);
+  assert.ok(pasteValue.length > 0, 'paste content preserved when opening county mode');
+
+  // Test: County mode active — paste content is not the candidate
+  await page.click('#propose-review');
+  await page.waitForTimeout(300);
+  var status2 = await page.$eval('#propose-status', el => el.textContent);
+  assert.ok(status2.includes('pasted GeoJSON') || status2.includes('county selection') || status2.includes('Candidate'),
+    'status explains paste vs county interaction');
 }
 
 async function runDesktopTests(page) {
