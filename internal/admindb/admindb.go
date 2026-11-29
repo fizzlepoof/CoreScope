@@ -133,6 +133,13 @@ func (s *Store) setPasswordComparer(compare func([]byte, []byte) error) {
 // lost an optimistic-concurrency race and must be retried from a fresh read.
 var ErrHashRegionDefinitionsChanged = errors.New("hash region definitions changed concurrently")
 
+// ErrHashRegionDefinitionConflict indicates that an editor save carried a
+// stale hash-region save revision: some other writer published into
+// hash_regions after the client loaded its list, so a blind full replace would
+// silently erase work the editor never saw (the approve-then-stale-save race,
+// finding 9). The save wrote nothing; reload and retry from fresh state.
+var ErrHashRegionDefinitionConflict = errors.New("hash region definitions changed since this list was loaded")
+
 // Open opens (creating if necessary) the admin database at path and
 // ensures its schema exists. Safe to call repeatedly / idempotent.
 func Open(path string) (*Store, error) {
@@ -246,6 +253,20 @@ func ensureSchema(db *sql.DB) error {
 			created_at         TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_hash_region_proposal_events_proposal ON hash_region_proposal_events(proposal_id)`,
+		// hash_regions_save_revision is the optimistic-concurrency token for
+		// ordinary editor saves (finding 9). One row, bumped inside every
+		// transaction that publishes into hash_regions — editor saves, merge
+		// imports, bootstrap replaces and proposal approvals alike. The editor
+		// GET returns the live token; a PUT carrying any other token was
+		// composed from a list that predates some publish (exactly the
+		// approve-then-stale-save interleaving) and is refused with a conflict
+		// instead of silently erasing the just-approved region. A PUT with no
+		// token keeps legacy blind-replace semantics for older callers.
+		`CREATE TABLE IF NOT EXISTS hash_regions_save_revision (
+			id       INTEGER PRIMARY KEY CHECK (id = 1),
+			revision INTEGER NOT NULL
+		)`,
+		`INSERT OR IGNORE INTO hash_regions_save_revision (id, revision) VALUES (1, 1)`,
 		// regions holds the IATA observer code -> friendly display name
 		// map used by the region filter UI. Distinct from hash_regions
 		// above — same word ("region"), unrelated concept. Only cmd/server
@@ -587,7 +608,10 @@ func (s *Store) ListHashRegionDefinitions() ([]HashRegionDefinition, error) {
 }
 
 // ReplaceHashRegionDefinitions atomically replaces the complete set of scope
-// definitions. Callers validate names, parent relationships, and geometry.
+// definitions and bumps the save revision. Callers validate names, parent
+// relationships, and geometry. Test fixtures and bootstrap paths use this;
+// concurrent HTTP saves go through CommitHashRegionDefinitions so a publish
+// that raced the editor's list read becomes a conflict, not an erasure.
 func (s *Store) ReplaceHashRegionDefinitions(definitions []HashRegionDefinition) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -598,7 +622,100 @@ func (s *Store) ReplaceHashRegionDefinitions(definitions []HashRegionDefinition)
 	if err := replaceHashRegionDefinitionsTx(tx, definitions); err != nil {
 		return err
 	}
+	if err := bumpHashRegionsSaveRevisionTx(tx); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// CommitHashRegionDefinitions atomically replaces the complete set of scope
+// definitions under an optimistic-concurrency token (finding 9). expectedRev
+// is the save revision the client's edited list was composed from; if it does
+// not match the live revision, some other writer published after that read —
+// typically a proposal approval — and the save returns
+// ErrHashRegionDefinitionConflict with nothing written, instead of erasing the
+// concurrently published region while permanent history still says approved.
+// On success the revision is bumped inside the same transaction, so every
+// competing editor holding the old token conflicts too.
+func (s *Store) CommitHashRegionDefinitions(definitions []HashRegionDefinition, expectedRev int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin commit tx: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op if Commit succeeded
+
+	liveRev, err := getHashRegionsSaveRevisionTx(tx)
+	if err != nil {
+		return err
+	}
+	if liveRev != expectedRev {
+		return ErrHashRegionDefinitionConflict
+	}
+	if err := replaceHashRegionDefinitionsTx(tx, definitions); err != nil {
+		return err
+	}
+	if err := bumpHashRegionsSaveRevisionTx(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit hash region definitions: %w", err)
+	}
+	return nil
+}
+
+// GetHashRegionsSaveRevision returns the current save revision token for the
+// hash_regions table. The editor GET surfaces it so a later PUT can prove its
+// list was composed from current state.
+func (s *Store) GetHashRegionsSaveRevision() (int64, error) {
+	return getHashRegionsSaveRevisionTx(s.db)
+}
+
+// queryRower and execer let the save-revision helpers run against either a
+// connection or an in-flight transaction.
+type queryRower interface {
+	QueryRow(query string, args ...interface{}) *sql.Row
+}
+
+type execer interface {
+	Exec(query string, args ...interface{}) (sql.Result, error)
+}
+
+func getHashRegionsSaveRevisionTx(q queryRower) (int64, error) {
+	var revision int64
+	if err := q.QueryRow(`SELECT revision FROM hash_regions_save_revision WHERE id = 1`).Scan(&revision); err != nil {
+		return 0, fmt.Errorf("read hash regions save revision: %w", err)
+	}
+	return revision, nil
+}
+
+func bumpHashRegionsSaveRevisionTx(q execer) error {
+	if _, err := q.Exec(`UPDATE hash_regions_save_revision SET revision = revision + 1 WHERE id = 1`); err != nil {
+		return fmt.Errorf("bump hash regions save revision: %w", err)
+	}
+	return nil
+}
+
+// listHashRegionDefinitionsTx reads the complete definition set inside a
+// transaction, ordered by name — the same view ListHashRegionDefinitions
+// exposes outside one.
+func listHashRegionDefinitionsTx(tx *sql.Tx) ([]HashRegionDefinition, error) {
+	rows, err := tx.Query(`
+		SELECT name, parent_name, description, color, geometry_json
+		FROM hash_regions
+		ORDER BY name ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("query hash region definitions: %w", err)
+	}
+	defer rows.Close()
+	var out []HashRegionDefinition
+	for rows.Next() {
+		var definition HashRegionDefinition
+		if err := rows.Scan(&definition.Name, &definition.ParentName, &definition.Description, &definition.Color, &definition.GeometryJSON); err != nil {
+			return nil, fmt.Errorf("scan hash region definition: %w", err)
+		}
+		out = append(out, definition)
+	}
+	return out, rows.Err()
 }
 
 // ReplaceHashRegionDefinitionsIfUnchanged performs an optimistic, atomic
@@ -611,33 +728,17 @@ func (s *Store) ReplaceHashRegionDefinitionsIfUnchanged(definitions, expected []
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op if Commit succeeded
 
-	rows, err := tx.Query(`
-		SELECT name, parent_name, description, color, geometry_json
-		FROM hash_regions
-		ORDER BY name ASC`)
+	current, err := listHashRegionDefinitionsTx(tx)
 	if err != nil {
-		return fmt.Errorf("query hash region definitions: %w", err)
-	}
-	var current []HashRegionDefinition
-	for rows.Next() {
-		var definition HashRegionDefinition
-		if err := rows.Scan(&definition.Name, &definition.ParentName, &definition.Description, &definition.Color, &definition.GeometryJSON); err != nil {
-			rows.Close()
-			return fmt.Errorf("scan hash region definition: %w", err)
-		}
-		current = append(current, definition)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
 		return err
 	}
 	if !hashRegionDefinitionsEqual(current, expected) {
 		return ErrHashRegionDefinitionsChanged
 	}
 	if err := replaceHashRegionDefinitionsTx(tx, definitions); err != nil {
+		return err
+	}
+	if err := bumpHashRegionsSaveRevisionTx(tx); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -714,6 +815,9 @@ func (s *Store) ReplaceHashRegions(names []string) error {
 		WHERE parent_name != ''
 		  AND parent_name NOT IN (SELECT name FROM hash_regions)`); err != nil {
 		return fmt.Errorf("clear stale hash region parents: %w", err)
+	}
+	if err := bumpHashRegionsSaveRevisionTx(tx); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -1781,6 +1885,13 @@ func (s *Store) ApproveHashRegionProposal(proposalID, expectedRevision, adminID 
 		head.ProposalName, head.ParentName, description, "", head.GeometryJSON, now,
 	); err != nil {
 		return HashRegionProposal{}, fmt.Errorf("publish approved hash region: %w", err)
+	}
+	// The save revision must advance in the same transaction that publishes
+	// the approved region (finding 9): an ordinary editor save whose token
+	// predates this approval then conflicts instead of erasing it. Bumping any
+	// later would let a stale save slip between publish and bump.
+	if err := bumpHashRegionsSaveRevisionTx(tx); err != nil {
+		return HashRegionProposal{}, err
 	}
 	if _, err := tx.Exec(
 		"UPDATE hash_region_proposals SET status = ?, updated_at = ? WHERE id = ?",

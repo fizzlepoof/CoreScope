@@ -332,6 +332,7 @@
   var drawingPoints = [];
   var tileLayer;
   var regionsLoaded = false;
+  var saveRevision = null; // finding 9: token from the last structured load
   var backupText = '';
   var backupPreview = null;
   var backupPreviewText = '';
@@ -1195,6 +1196,11 @@
       }) : (body.hashRegions || []).map(function (name) {
         return { name: normalize(name), parentName: '', description: '', color: '', geometry: null };
       });
+      // PRO-1427 finding 9: the save token from this load. Every structured
+      // save echoes it back, so a publish that landed while this page sat
+      // open (a proposal approval) turns our stale save into a reloadable
+      // conflict instead of silently erasing the approved region.
+      saveRevision = typeof body.saveRevision === 'number' ? body.saveRevision : null;
       regionsLoaded = true;
       renderRows();
       updatePayloadStatus();
@@ -1360,14 +1366,19 @@
     fetchJSON('/api/admin/hash-regions', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ hashRegionDefinitions: payload }),
-    }).then(function () {
+      body: JSON.stringify({ hashRegionDefinitions: payload, saveRevision: saveRevision }),
+    }).then(function (body) {
+      if (body && typeof body.saveRevision === 'number') saveRevision = body.saveRevision;
       saveStatus.textContent = 'Saved. Changes take effect within about 15 seconds.';
       try { localStorage.setItem('corescope-hash-regions-version', String(Date.now())); } catch (_) {}
       return loadRegions();
     }).catch(function (error) {
       showError(error);
-      saveStatus.textContent = '';
+      if (String((error && error.message) || '').indexOf('changed since this list was loaded') !== -1) {
+        saveStatus.textContent = 'Someone else changed regions — reload to see the latest, then re-apply your edit.';
+      } else {
+        saveStatus.textContent = '';
+      }
     }).then(function () { updatePayloadStatus(); });
   });
 

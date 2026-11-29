@@ -4178,7 +4178,13 @@ func (s *Server) handleAdminGetHashRegions(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, "failed to read hash regions")
 		return
 	}
-	response, err := newHashRegionDefinitionsResponse(definitions)
+	saveRevision, err := s.admin.GetHashRegionsSaveRevision()
+	if err != nil {
+		log.Printf("[hash-regions] save revision load failed: %v", err)
+		writeError(w, http.StatusInternalServerError, "failed to read hash regions")
+		return
+	}
+	response, err := newHashRegionDefinitionsResponse(definitions, saveRevision)
 	if err != nil {
 		log.Printf("[hash-regions] invalid stored definitions: %v", err)
 		writeError(w, http.StatusInternalServerError, "failed to read hash regions")
@@ -4211,6 +4217,9 @@ func (s *Server) handleAdminPutHashRegions(w http.ResponseWriter, r *http.Reques
 	var body struct {
 		HashRegions           []string                       `json:"hashRegions"`
 		HashRegionDefinitions *[]hashRegionDefinitionPayload `json:"hashRegionDefinitions"`
+		// SaveRevision is the token from the matching GET; nil means a legacy
+		// caller that predates the compare-and-replace contract.
+		SaveRevision *int64 `json:"saveRevision,omitempty"`
 	}
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(&body); err != nil {
@@ -4242,12 +4251,37 @@ func (s *Server) handleAdminPutHashRegions(w http.ResponseWriter, r *http.Reques
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := s.admin.ReplaceHashRegionDefinitions(definitions); err != nil {
+		// Compare-and-replace at the full-replacement boundary (finding 9):
+		// a structured save carries the saveRevision its list was loaded with.
+		// If any other writer published into hash_regions since — typically a
+		// proposal approval while the editor page sat open — a blind replace
+		// would silently erase the just-approved region while permanent
+		// history still says approved. The store refuses that token mismatch
+		// with a conflict, writing nothing; the admin reloads and retries from
+		// fresh state. A save with no saveRevision at all keeps legacy
+		// blind-replace semantics for older callers.
+		if body.SaveRevision != nil {
+			if err := s.admin.CommitHashRegionDefinitions(definitions, *body.SaveRevision); err != nil {
+				if errors.Is(err, admindb.ErrHashRegionDefinitionConflict) || errors.Is(err, admindb.ErrHashRegionDefinitionsChanged) {
+					writeError(w, http.StatusConflict, "hash regions changed since this list was loaded; reload before saving")
+					return
+				}
+				log.Printf("[hash-regions] save definitions failed: %v", err)
+				writeError(w, http.StatusInternalServerError, "failed to save hash regions")
+				return
+			}
+		} else if err := s.admin.ReplaceHashRegionDefinitions(definitions); err != nil {
 			log.Printf("[hash-regions] save definitions failed: %v", err)
 			writeError(w, http.StatusInternalServerError, "failed to save hash regions")
 			return
 		}
-		response, err := newHashRegionDefinitionsResponse(definitions)
+		saveRevision, err := s.admin.GetHashRegionsSaveRevision()
+		if err != nil {
+			log.Printf("[hash-regions] save revision read after save failed: %v", err)
+			writeError(w, http.StatusInternalServerError, "failed to save hash regions")
+			return
+		}
+		response, err := newHashRegionDefinitionsResponse(definitions, saveRevision)
 		if err != nil {
 			log.Printf("[hash-regions] encode saved definitions failed: %v", err)
 			writeError(w, http.StatusInternalServerError, "failed to save hash regions")
