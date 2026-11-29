@@ -191,7 +191,7 @@ Additional security requirements:
 - Keep approved-boundary rendering separate from observed relay evidence.
   No inferred relay hull becomes an administrative boundary through this workflow.
 
-## Proposed implementation milestones — not started
+## Implementation milestones and acceptance criteria
 
 Each milestone needs a source-fresh plan and explicit implementation authorization.
 The checkboxes below describe future acceptance, not work completed by this PR.
