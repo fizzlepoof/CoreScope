@@ -2501,6 +2501,47 @@
       ]
     },
     {
+      "path": "tests/e2e/test-hash-region-moderation-e2e.js",
+      "suite": "e2e",
+      "command": [
+        "node",
+        "tests/e2e/test-hash-region-moderation-e2e.js"
+      ],
+      "requirements": {
+        "environment": [
+          {
+            "name": "LEAFLET_FIXTURE_DIR",
+            "required": true,
+            "description": "directory containing the pinned Leaflet 1.9.4 dist assets; workflow uses node_modules/leaflet/dist"
+          },
+          {
+            "name": "CHROMIUM_PATH",
+            "required": false,
+            "description": "system Chromium executable override; bundled Playwright Chromium is used when unset"
+          },
+          {
+            "name": "MODERATION_MAP_SCREENSHOT",
+            "required": false,
+            "description": "optional output path for the moderation map browser screenshot"
+          }
+        ],
+        "flags": []
+      },
+      "status": "active",
+      "statusEvidence": [
+        {
+          "source": ".github/workflows/deploy.yml",
+          "detail": "explicit browser contract step after Playwright Chromium installation, using the local npm Leaflet fixture"
+        }
+      ],
+      "classificationEvidence": [
+        {
+          "source": "tests/e2e/test-hash-region-moderation-e2e.js",
+          "detail": "imports Playwright, loads pinned local Leaflet assets, and exercises hash-region moderation in a browser"
+        }
+      ]
+    },
+    {
       "path": "tests/e2e/test-home-coverage-e2e.js",
       "suite": "e2e",
       "command": [
