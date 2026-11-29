@@ -93,7 +93,7 @@ const CORRECTED_GEOMETRY = {
 };
 const STORED_GEOMETRY = JSON.parse(queue.proposals[0].geometryJson);
 
-function adminHarness() {
+function adminHarness(historyResponse) {
   const vm = require('vm');
   function element(seed) {
     const handlers = {};
@@ -145,6 +145,8 @@ function adminHarness() {
     if (path === '/geo/us-counties.geojson') return Promise.resolve(respond({ type: 'FeatureCollection', features: [] }));
     if (path.startsWith('/api/admin/proposals/hash-regions')) {
       if (!opts || opts.method !== 'POST') {
+        const id = /^\/api\/admin\/proposals\/hash-regions\/(\d+)(?:\?|$)/.exec(path);
+        if (id && historyResponse) return historyResponse(Number(id[1])).then(respond);
         return Promise.resolve(respond(path.endsWith('/4') ? HISTORY_PAGE : queue));
       }
       posts.push({ path, body: JSON.parse(opts.body) });
@@ -181,6 +183,18 @@ function adminHarness() {
   return { window, control, posts, flush, selectPendingThread };
 }
 
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((accept, refuse) => { resolve = accept; reject = refuse; });
+  return { promise, resolve, reject };
+}
+
+function historyPage(proposalId, note) {
+  return { proposalId, total: 1, offset: 0, limit: 100, hasMore: false, events: [
+    { proposalId, eventId: proposalId * 10, kind: 'submitted', revision: 1, note },
+  ] };
+}
+
 const adminFailures = [];
 async function adminRegression(name, test) {
   try { await test(); console.log('PASS: ' + name); }
@@ -188,6 +202,46 @@ async function adminRegression(name, test) {
 }
 
 (async () => {
+  await adminRegression('a late A history response cannot replace B or retarget event redaction', async () => {
+    const a = deferred(), b = deferred();
+    const h = adminHarness(id => (id === 4 ? a : b).promise);
+    await h.flush();
+    const cards = h.control('proposal-queue-list').children;
+    cards[0].children[0].children[1].fire('click');
+    cards[1].children[0].children[1].fire('click');
+    b.resolve(historyPage(6, 'event from B'));
+    await h.flush();
+    a.resolve(historyPage(4, 'stale event from A'));
+    await h.flush();
+
+    const rows = h.control('proposal-history-list').children;
+    assert.equal(rows.length, 1, 'A must not append to the selected window');
+    assert.equal(rows[0].children[2].textContent, 'event from B');
+    rows[0].fire('click');
+    h.control('proposal-redact-reason').value = 'fixture reason';
+    h.control('proposal-event-redact-btn').fire('click');
+    await h.flush();
+    assert.deepEqual(h.posts[0].body, { proposalId: 6, expectedRevision: 3, eventId: 60, reason: 'fixture reason' });
+  });
+
+  await adminRegression('a retired history request cannot report an error after returning to the same thread', async () => {
+    const firstA = deferred(), secondA = deferred(), b = deferred();
+    const requests = { 4: [firstA, secondA], 6: [b] };
+    const h = adminHarness(id => requests[id].shift().promise);
+    await h.flush();
+    const cards = h.control('proposal-queue-list').children;
+    [0, 1, 0].forEach(index => cards[index].children[0].children[1].fire('click'));
+    secondA.resolve(historyPage(4, 'current event from A'));
+    await h.flush();
+    const status = h.control('proposal-history-status').textContent;
+    b.resolve(historyPage(6, 'retired event from B'));
+    await h.flush();
+    firstA.reject(new Error('retired request failed'));
+    await h.flush();
+    assert.equal(h.control('proposal-history-status').textContent, status);
+    assert.equal(h.control('proposal-history-list').children.length, 1);
+  });
+
   await adminRegression('Save correction posts the server schema: name, note and a corrected geometry', async () => {
     const h = adminHarness();
     await h.selectPendingThread();

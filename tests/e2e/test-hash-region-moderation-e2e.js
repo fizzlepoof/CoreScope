@@ -1,0 +1,341 @@
+#!/usr/bin/env node
+'use strict';
+
+// Run with CHROMIUM_PATH and LEAFLET_FIXTURE_DIR (the Leaflet 1.9.4 JS and CSS
+// pinned by the admin page). All browser traffic is loopback or fulfilled here.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const { test, before, after } = require('node:test');
+const { chromium } = require('playwright');
+
+const api = '/api/admin/proposals/hash-regions';
+const cdn = 'https://unpkg.com/leaflet@1.9.4/dist/';
+const root = path.resolve(__dirname, '../../public');
+const candidate = { type: 'Polygon', coordinates: [[[1, 1], [2, 1], [2, 2], [1, 1]]] };
+const historical = { type: 'MultiPolygon', coordinates: [[[[3, 3], [4, 3], [4, 4], [3, 3]]]] };
+const approved = { type: 'Polygon', coordinates: [[[5, 5], [6, 5], [6, 6], [5, 5]]] };
+const corrected = { type: 'Polygon', coordinates: [[[7, 7], [8, 7], [8, 8], [7, 7]]] };
+const markup = '<strong data-fixture-note>literal note</strong>';
+let browser;
+let leafletDir;
+before(async () => {
+  assert.ok(process.env.LEAFLET_FIXTURE_DIR, 'set LEAFLET_FIXTURE_DIR to the SRI-pinned Leaflet 1.9.4 assets');
+  leafletDir = path.resolve(process.env.LEAFLET_FIXTURE_DIR);
+  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, headless: true, timeout: 10000 });
+});
+after(async () => { if (browser) await browser.close(); });
+
+function head(proposalId, proposalName) {
+  return { proposalId, proposalName, parentName: '', geometryJson: JSON.stringify(candidate),
+    note: 'fixture candidate note', noteRedacted: false, revision: 1, status: 'pending' };
+}
+
+function event(proposal, eventId, note, geometry, kind = 'comment') {
+  return { proposalId: proposal.proposalId, eventId, note, kind, revision: proposal.revision,
+    actorType: 'admin', actorLabel: 'fixture moderator', redacted: false, snapshotName: proposal.proposalName,
+    snapshotGeometryJson: geometry ? JSON.stringify(geometry) : '' };
+}
+
+function holdNext(gates, key) {
+  let notify, release;
+  const entered = new Promise(resolve => { notify = resolve; });
+  const wait = new Promise(resolve => { release = resolve; });
+  gates.set(key, { notify, wait });
+  return { entered, release };
+}
+
+async function fixture(run) {
+  const a = head(11, '#fixture-a');
+  const b = head(22, '#fixture-b');
+  const heads = new Map([[11, a], [22, b]]);
+  const events = new Map([[11, [event(a, 1101, 'A-only event', historical)]],
+    [22, [event(b, 2201, 'B-only event', historical)]]]);
+  const gets = [];
+  const writes = [];
+  const gates = new Map();
+  const failures = new Map();
+  const errors = [];
+  let queueReads = 0;
+  const contentType = { '.html': 'text/html', '.css': 'text/css', '.js': 'application/javascript', '.svg': 'image/svg+xml' };
+
+  const server = http.createServer(async (request, response) => {
+    function send(body, status = 200) {
+      response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      response.end(JSON.stringify(body));
+    }
+    try {
+      const url = new URL(request.url, 'http://localhost');
+      const name = url.pathname;
+      if (name === '/api/admin/me') return send({ username: 'fixture moderator' });
+      if (name === '/api/admin/hash-regions') return send({ hashRegionDefinitions: [], saveRevision: 0 });
+      if (name === '/api/config/client') return send({});
+      if (name === '/geo/us-counties.geojson') return send({ type: 'FeatureCollection', features: [] });
+      if (name === api && request.method === 'GET') {
+        queueReads++;
+        const status = url.searchParams.get('status');
+        const proposals = [...heads.values()].filter(proposal => status === 'all' || proposal.status === status);
+        return send({ proposals, total: proposals.length, pendingCount: [...heads.values()].filter(p => p.status === 'pending').length,
+          approved: [{ name: '#fixture-approved', geometryJson: JSON.stringify(approved) }] });
+      }
+      if (name.startsWith(api + '/')) {
+        const action = name.slice(api.length + 1);
+        const offset = Number(url.searchParams.get('offset') || 0);
+        const key = request.method === 'GET' ? `${action}:${offset}` : action;
+        const gate = gates.get(key);
+        if (gate) {
+          gates.delete(key);
+          gate.notify();
+          await gate.wait;
+        }
+        if (failures.has(key)) {
+          const status = failures.get(key);
+          failures.delete(key);
+          return send({ error: 'fixture request refused' }, status);
+        }
+        if (request.method === 'GET') {
+          const proposalId = Number(action);
+          const rows = events.get(proposalId);
+          const limit = Number(url.searchParams.get('limit') || 100);
+          gets.push({ proposalId, offset, limit });
+          return send({ proposalId, offset, limit, total: rows.length, hasMore: offset + limit < rows.length,
+            events: rows.slice(offset, offset + limit) });
+        }
+        assert.equal(request.method, 'POST');
+        let raw = '';
+        for await (const chunk of request) raw += chunk;
+        const body = JSON.parse(raw);
+        writes.push({ action, body });
+        const proposal = heads.get(body.proposalId);
+        const rows = events.get(body.proposalId);
+        assert.ok(proposal, 'write names a fixture thread');
+        assert.equal(body.expectedRevision, proposal.revision, 'expectedRevision must match the current candidate');
+        const nextId = rows[rows.length - 1].eventId + 1;
+        if (action === 'redact-event') {
+          const target = rows.find(row => row.eventId === body.eventId);
+          assert.ok(target && !target.redacted, 'an unmasked event belongs to the posted thread');
+          target.redacted = true;
+          target.note = '';
+          rows.push(event(proposal, nextId, body.reason, candidate, 'redaction'));
+          return send({ eventId: target.eventId, redacted: true, confirmation: 'Recorded row masked.' });
+        }
+        if (action === 'revise') {
+          Object.assign(proposal, { proposalName: body.name, parentName: body.parentName, note: body.note,
+            geometryJson: JSON.stringify(body.geometry), revision: proposal.revision + 1 });
+          rows.push(event(proposal, nextId, body.note, body.geometry, 'revision'));
+        } else if (action === 'comment') {
+          rows.push(event(proposal, nextId, body.comment, JSON.parse(proposal.geometryJson)));
+        } else if (action === 'approve') {
+          proposal.status = 'approved';
+          rows.push(event(proposal, nextId, '', JSON.parse(proposal.geometryJson), 'approve'));
+        } else if (action === 'redact') {
+          proposal.note = '';
+          proposal.noteRedacted = true;
+          rows.push(event(proposal, nextId, body.reason, JSON.parse(proposal.geometryJson), 'redaction'));
+        } else {
+          assert.fail('unexpected fixture moderation action: ' + action);
+        }
+        const { proposalId, proposalName, parentName, status, revision } = proposal;
+        return send({ proposalId, proposalName, parentName, status, revision });
+      }
+      const file = path.resolve(root, '.' + (name === '/admin/hash-regions' ? name + '.html' : name));
+      if (request.method !== 'GET' || !file.startsWith(root + path.sep) || !fs.existsSync(file)) {
+        return response.writeHead(404).end();
+      }
+      response.writeHead(200, { 'Content-Type': contentType[path.extname(file)] || 'application/octet-stream' });
+      response.end(fs.readFileSync(file));
+    } catch (error) {
+      errors.push(error.message);
+      send({ error: 'fixture assertion failed' }, 500);
+    }
+  });
+  await new Promise((resolve, reject) => server.listen(0, '127.0.0.1', resolve).once('error', reject));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1280, height: 900 } });
+  try {
+    await context.route('**/*', async route => {
+      const url = route.request().url();
+      if (new URL(url).origin === origin) return route.continue();
+      if (url === cdn + 'leaflet.js' || url === cdn + 'leaflet.css') {
+        return route.fulfill({ path: path.join(leafletDir, path.basename(url)), headers: { 'Access-Control-Allow-Origin': '*' } });
+      }
+      return route.fulfill({ status: 204 }); // no tile, icon or font requests leave the fixture
+    });
+    const page = await context.newPage();
+    page.on('pageerror', error => errors.push(error.message));
+    page.setDefaultTimeout(2500);
+    await page.addInitScript(({ api, cdn }) => {
+      window.fixture = { decoded: [], geometry: [], dashed: 0 };
+      const originalFetch = window.fetch;
+      window.fetch = async (...args) => {
+        const response = await originalFetch(...args);
+        if (String(args[0]).startsWith(api)) {
+          const json = response.json.bind(response);
+          response.json = async () => {
+            const body = await json();
+            // Observe the response on the next task, after the application's promise chain.
+            setTimeout(() => window.fixture.decoded.push(String(args[0])), 0);
+            return body;
+          };
+        }
+        return response;
+      };
+      document.addEventListener('load', e => {
+        if (e.target.src !== cdn + 'leaflet.js') return;
+        const addData = L.GeoJSON.prototype.addData;
+        L.GeoJSON.prototype.addData = function (geometry) {
+          if (geometry && geometry.coordinates) window.fixture.geometry.push(geometry);
+          return addData.call(this, geometry);
+        };
+      }, true);
+      const stroke = CanvasRenderingContext2D.prototype.stroke;
+      CanvasRenderingContext2D.prototype.stroke = function (...args) {
+        if (this.canvas.closest('#geometry-map') && this.getLineDash().length) window.fixture.dashed++;
+        return stroke.apply(this, args);
+      };
+    }, { api, cdn });
+    await page.goto(origin + '/admin/hash-regions', { timeout: 10000 });
+    await page.locator('.proposal-thread-card').first().waitFor();
+    await run({ page, a, b, events, gets, writes, gate: key => holdNext(gates, key), failures,
+      queueReads: () => queueReads });
+    assert.deepEqual(errors, [], 'no browser exceptions or fixture contract failures');
+  } finally {
+    await context.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+function review(page, name) {
+  return page.locator('.proposal-thread-card').filter({ hasText: name }).getByRole('button', { name: 'Review' }).click();
+}
+function rows(page) { return page.locator('#proposal-history-list li'); }
+function text(page, selector, value) {
+  return page.waitForFunction(({ selector, value }) => document.querySelector(selector)?.textContent.includes(value),
+    { selector, value }, { timeout: 2500 });
+}
+
+async function historyDecoded(page, id, count) {
+  await page.waitForFunction(({ url, count }) => window.fixture.decoded.filter(entry => entry.split('?')[0] === url).length >= count,
+    { url: api + '/' + id, count }, { timeout: 2500 });
+}
+
+test('late A history cannot enable a redaction against B with an A event', { timeout: 20000 }, () => fixture(async h => {
+  const { page, writes } = h;
+  const a = h.gate('11:0');
+  await review(page, '#fixture-a');
+  await a.entered;
+  await review(page, '#fixture-b');
+  await rows(page).getByText('B-only event').waitFor();
+  a.release();
+  await historyDecoded(page, 11, 1);
+  assert.equal(await rows(page).count(), 1, 'the late A page cannot pollute B');
+  assert.ok(await page.locator('#proposal-event-redact-btn').isDisabled());
+  await rows(page).getByText('B-only event').click();
+  await page.locator('#proposal-redact-reason').fill('synthetic redaction reason');
+  await page.locator('#proposal-event-redact-btn').click();
+  await text(page, '#proposal-decision-status', 'Recorded row masked.');
+  await rows(page).getByText('[redacted', { exact: false }).waitFor();
+  assert.deepEqual(writes, [{ action: 'redact-event', body: { proposalId: 22, expectedRevision: 1,
+    eventId: 2201, reason: 'synthetic redaction reason' } }]);
+  assert.ok(await page.locator('#proposal-event-redact-btn').isDisabled());
+}));
+
+test('history stays bounded, pages both ways, and draws actual snapshot beside the head', { timeout: 20000 }, () => fixture(async h => {
+  const { page, a, events, gets } = h;
+  for (let i = 1; i < 100; i++) events.get(11).push(event(a, 1101 + i, `older fixture event ${i}`));
+  events.get(11).push(event(a, 1201, markup, historical), event(a, 1202, 'no stored snapshot'));
+  // A foreign row must neither be displayed nor become a redaction target.
+  events.get(11).push(event(h.b, 2202, 'foreign row', historical));
+  await review(page, '#fixture-a');
+  await rows(page).getByText('A-only event').waitFor();
+  assert.equal(await rows(page).count(), 100);
+  await page.locator('#proposal-history-more-btn').click();
+  await rows(page).getByText(markup, { exact: true }).waitFor();
+  assert.equal(await rows(page).count(), 2, 'only the current page and its own events are rendered');
+  assert.equal(await page.locator('[data-fixture-note]').count(), 0);
+  await rows(page).getByRole('button').first().press('Enter');
+  await page.waitForFunction(() => window.fixture.dashed > 0);
+  const geometries = await page.evaluate(() => window.fixture.geometry);
+  assert.ok(geometries.some(g => JSON.stringify(g) === JSON.stringify(candidate)));
+  assert.ok(geometries.some(g => JSON.stringify(g) === JSON.stringify(approved)));
+  assert.ok(geometries.some(g => JSON.stringify(g) === JSON.stringify(historical)), 'actual historical GeoJSON reached Leaflet');
+  await text(page, '#proposal-history-geometry-status', 'Historical boundary');
+  if (process.env.MODERATION_MAP_SCREENSHOT) {
+    await page.locator('#geometry-map').screenshot({ path: process.env.MODERATION_MAP_SCREENSHOT, timeout: 4000 });
+  }
+  await rows(page).getByText('no stored snapshot').click();
+  await text(page, '#proposal-history-geometry-status', 'No stored boundary');
+  const strokes = await page.evaluate(() => window.fixture.dashed);
+  await page.locator('#proposal-history-back-btn').click();
+  await rows(page).getByText('A-only event').waitFor();
+  assert.equal(await rows(page).count(), 100);
+  assert.equal(await page.evaluate(() => window.fixture.dashed), strokes);
+  await page.locator('#proposal-history-more-btn').click();
+  await rows(page).getByText(markup, { exact: true }).waitFor();
+  assert.deepEqual(gets.map(read => read.offset), [0, 100, 0, 100]);
+}));
+
+test('owned writes refresh the active page, candidate revision, and a head leaving the pending queue', { timeout: 20000 }, () => fixture(async h => {
+  const { page, a, events, gets, writes } = h;
+  for (let i = 1; i <= 100; i++) events.get(11).push(event(a, 1101 + i, `fixture event ${i}`));
+  await review(page, '#fixture-a');
+  await rows(page).getByText('A-only event').waitFor();
+  await page.locator('#proposal-history-more-btn').click();
+  await rows(page).getByText('fixture event 100', { exact: true }).waitFor();
+  await page.locator('#proposal-revise-name').fill('corrected-fixture');
+  await page.locator('#proposal-revise-note').fill('corrected fixture note');
+  await page.locator('#proposal-revise-geometry').fill(JSON.stringify(corrected));
+  await page.locator('#proposal-revise-btn').click();
+  await text(page, '#proposal-selected-status', '#corrected-fixture at revision 2');
+  await rows(page).getByText('corrected fixture note').waitFor();
+  assert.equal(await rows(page).count(), 2);
+  assert.equal(gets.at(-1).offset, 100);
+  assert.deepEqual(writes[0].body.geometry, corrected);
+  assert.ok((await page.evaluate(() => window.fixture.geometry)).some(g => JSON.stringify(g) === JSON.stringify(corrected)));
+  await page.locator('#proposal-comment-input').fill('newly saved comment');
+  await page.locator('#proposal-comment-form button').click();
+  await rows(page).getByText('newly saved comment').waitFor();
+  assert.equal(await page.locator('#proposal-comment-input').inputValue(), '');
+  assert.equal(writes[1].body.expectedRevision, 2);
+  await page.locator('#proposal-redact-reason').fill('synthetic head mask');
+  await page.locator('#proposal-redact-note-btn').click();
+  await rows(page).getByText('synthetic head mask').waitFor();
+  assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.');
+  await page.locator('#proposal-approve-btn').click();
+  await text(page, '#proposal-selected-status', 'revision 2 (approved)');
+  await rows(page).getByText('approve · r2').waitFor();
+  await page.locator('.proposal-thread-card').filter({ hasText: '#corrected-fixture' }).waitFor({ state: 'detached' });
+  assert.ok(gets.slice(1).every(read => read.offset === 100));
+}));
+
+test('a delayed write from retired A cannot refresh B or erase B drafts; current failures retain drafts', { timeout: 20000 }, () => fixture(async h => {
+  const { page, gets } = h;
+  await review(page, '#fixture-a');
+  await rows(page).getByText('A-only event').waitFor();
+  await page.locator('#proposal-comment-input').fill('A submitted draft');
+  const post = h.gate('comment');
+  await page.locator('#proposal-comment-form button').click();
+  await post.entered;
+  await review(page, '#fixture-b');
+  await rows(page).getByText('B-only event').waitFor();
+  await page.locator('#proposal-comment-input').fill('B unsaved draft');
+  await page.locator('#proposal-revise-note').fill('B unsaved correction');
+  const queueRead = page.waitForResponse(response => new URL(response.url()).pathname === api);
+  post.release();
+  await queueRead;
+  await page.waitForFunction(api => window.fixture.decoded.filter(url => url.startsWith(api + '?')).length === 2,
+    api, { timeout: 2500 });
+  assert.equal(h.queueReads(), 2, 'the global queue still refreshes after a retired write');
+  assert.equal(await page.locator('#proposal-comment-input').inputValue(), 'B unsaved draft');
+  assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'B unsaved correction');
+  assert.equal(await page.locator('#proposal-decision-status').textContent(), '');
+  assert.deepEqual(gets.map(read => read.proposalId), [11, 22]);
+  h.failures.set('comment', 409);
+  await page.locator('#proposal-comment-form button').click();
+  await text(page, '#proposal-decision-status', 'Moderation failed: fixture request refused');
+  assert.equal(await page.locator('#proposal-comment-input').inputValue(), 'B unsaved draft');
+  assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'B unsaved correction');
+  assert.equal(await rows(page).count(), 1);
+}));
