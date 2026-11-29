@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -939,7 +938,7 @@ func TestAdminProposalModerationRoutesAreGateWrapped(t *testing.T) {
 
 	soloW := httptest.NewRecorder()
 	soloReq := httptest.NewRequest(http.MethodPost, "/api/admin/proposals/hash-regions/approve",
-		bytes.NewRoomString(decisionPayload(seeded.ProposalID, seeded.Revision)))
+		bytes.NewBufferString(decisionPayload(seeded.ProposalID, seeded.Revision)))
 	soloReq.AddCookie(session)
 	relay.ServeHTTP(soloW, soloReq)
 	if soloW.Code != http.StatusForbidden {
@@ -948,7 +947,7 @@ func TestAdminProposalModerationRoutesAreGateWrapped(t *testing.T) {
 
 	gatedW := httptest.NewRecorder()
 	gatedReq := httptest.NewRequest(http.MethodPost, "/api/admin/proposals/hash-regions/approve",
-		bytes.NewRoomString(decisionPayload(seeded.ProposalID, seeded.Revision)))
+		bytes.NewBufferString(decisionPayload(seeded.ProposalID, seeded.Revision)))
 	gatedReq.AddCookie(session)
 	gatedReq.AddCookie(csrf)
 	gatedReq.Header.Set(adminCSRFHeaderName, csrf.Value)
