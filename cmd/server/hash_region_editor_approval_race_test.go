@@ -181,3 +181,75 @@ func TestInterleavedEditorSaveAndApprovalPreserveEveryAcceptedRegion(t *testing.
 		t.Errorf("history must keep the attributed approve event alongside the surviving definition, got %+v", page.Events)
 	}
 }
+
+// queueSaveRevisionFromReadback proves the finding-9 client-state clause at the
+// boundary the one-page review UI actually uses: after an approval publishes a
+// region and the stale ordinary save conflicts, the proposal queue readback the
+// admin page already polls must itself carry the CURRENT saveRevision token.
+// Without it the shared editor snapshot stays silently stale after every
+// approval — the client would need a separate definitions reload to recover,
+// which is exactly the state-invalidation gap finding 9 names. The token in
+// the queue response must equal the live store revision so a subsequent PUT
+// composed from refreshed state succeeds instead of conflicting again.
+func TestQueueReadbackAfterApprovalConflictCarriesFreshSaveRevision(t *testing.T) {
+	srv := newTestAdminServer(t)
+	pending := seedModeratedQueue(t, srv)
+	session, csrf := logModeratorIn(t, srv)
+
+	approve := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/approve", srv.handleAdminProposalApprove,
+		decisionPayload(pending.ProposalID, pending.Revision))
+	if approve.Code != http.StatusOK {
+		t.Fatalf("approve: want 200, got %d: %s", approve.Code, approve.Body.String())
+	}
+
+	live, err := srv.admin.GetHashRegionsSaveRevision()
+	if err != nil {
+		t.Fatalf("live save revision: %v", err)
+	}
+	if live <= 0 {
+		t.Fatalf("approval must advance a positive saveRevision, got %d", live)
+	}
+
+	queue := getModeration(t, srv, session,
+		"/api/admin/proposals/hash-regions?status=all", srv.handleAdminProposalQueue)
+	if queue.Code != http.StatusOK {
+		t.Fatalf("queue readback after approval: want 200, got %d: %s", queue.Code, queue.Body.String())
+	}
+	var refreshed struct {
+		SaveRevision *int64 `json:"saveRevision"`
+	}
+	if decodeErr := json.Unmarshal(queue.Body.Bytes(), &refreshed); decodeErr != nil {
+		t.Fatalf("decode queue readback: %v", decodeErr)
+	}
+	if refreshed.SaveRevision == nil {
+		t.Fatalf("queue readback after a hash_regions publish must expose the current saveRevision token, got none: %s",
+			queue.Body.String())
+	}
+	if *refreshed.SaveRevision != live {
+		t.Fatalf("queue readback saveRevision must equal the live revision %d, got %d", live, *refreshed.SaveRevision)
+	}
+
+	// The refreshed token is usable immediately: a PUT composed from it lands
+	// instead of conflicting again, so the conflict path never traps the page.
+	recovered := struct {
+		HashRegionDefinitions []hashRegionDefinitionPayload `json:"hashRegionDefinitions"`
+		SaveRevision          int64                         `json:"saveRevision"`
+	}{
+		HashRegionDefinitions: []hashRegionDefinitionPayload{{Name: "#coast"}},
+		SaveRevision:          *refreshed.SaveRevision,
+	}
+	encoded, encErr := json.Marshal(recovered)
+	if encErr != nil {
+		t.Fatalf("encode refreshed save: %v", encErr)
+	}
+	retry := putEditorDefinitions(t, srv, session, csrf, string(encoded))
+	if retry.Code != http.StatusOK {
+		t.Fatalf("ordinary save composed from the queue-refreshed token: want 200, got %d: %s",
+			retry.Code, retry.Body.String())
+	}
+	stored := approvedDefinitionNames(t, srv)
+	if _, ok := stored["#new bay"]; !ok {
+		t.Fatalf("the recovered save must preserve the approved proposal, got %v", stored)
+	}
+}
