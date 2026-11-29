@@ -46,6 +46,16 @@ function findLastRenderedGeometry(ctx) {
   return null;
 }
 
+// token.renderedGeometry is produced inside the vm sandbox. Even though JSON
+// is shared, deepStrictEqual can still reject structurally-equal values over
+// realm-provenance details, and it would not normalize undefined-valued
+// members. Compare a faithful JSON round-trip instead: every coordinate,
+// type and property assertion stays intact, and extra marker properties on a
+// superseded candidate still fail the comparison.
+function normalizedGeometry(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
 function makeElement(id, tag) {
   return {
     id: id,
@@ -315,21 +325,29 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     sb.init();
     // Start a slow upload whose text carries POLY_B geometry.
     var chooser = sb.dom.get('region-proposal-file');
-    chooser.files = [{ name: 'old.geojson', content: POLY_B, slowContent: POLY_B }];
+    // The upload carries a marker property that must never reach the candidate.
+    var staleUploadText = JSON.stringify(Object.assign(JSON.parse(POLY_B), { markerProperty: 'stale-upload-wins' }));
+    chooser.files = [{ name: 'old.geojson', content: staleUploadText, slowContent: staleUploadText }];
     sb.change('region-proposal-file');
     // While the read is pending, the visitor pastes a newer candidate.
     sb.dom.get('region-proposal-paste').value = POLY_A;
-    await flush(); await flush();
+    await flush(); await flush(); await flush();
     assert.strictEqual(sb.dom.get('region-proposal-paste').value, POLY_A,
       'a superseded upload completion must not clear or replace the newer pasted GeoJSON');
     sb.dom.get('region-proposal-name').value = 'paste wins';
     await captureReviewed(sb);
     assert.doesNotMatch(sb.status(), /Cannot preview/, 'newer paste previews cleanly');
-    // The reviewed geometry must be POLY_A: its bounds sit near 5,5 only for the stale upload.
     var token = findLastRenderedGeometry(sb.ctx);
     assert.ok(token, 'a candidate geometry was rendered during review');
     assert.deepStrictEqual(token.renderedGeometry, JSON.parse(POLY_A),
       'the reviewed and previewed geometry is the newer paste, not the stale upload text');
+    // The strongest ownership proof: whatever submit posts must equal the newer paste.
+    sb.fetchQueue.length; // no-op keep
+    sb.click('region-proposal-submit');
+    assert.strictEqual(sb.ctx.__proposalPosts.length, 1, 'reviewed candidate submits once after the stale read settled');
+    var posted = JSON.parse(sb.ctx.__proposalPosts[0].options.body);
+    assert.deepStrictEqual(posted.geometry, JSON.parse(POLY_A),
+      'the posted geometry is the newer paste, never the superseded upload text');
   });
 
   caseOf('RED: a late response for a superseded submission cannot confirm after remount', async function () {
@@ -352,6 +370,97 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     await flush(); await flush();
     assert.strictEqual(sb.dom.get('region-proposal-confirmation').textContent, '',
       'a stale completion after navigation/remount must not write a confirmation into the new page instance');
+  });
+
+  caseOf('RED: a late success within the SAME mount cannot confirm a superseded candidate', async function () {
+    var sb = buildSandbox();
+    installReader(sb.ctx, 'fast');
+    sb.init();
+    sb.fetchQueue.push(deferred());
+    sb.dom.get('region-proposal-paste').value = POLY_A;
+    sb.dom.get('region-proposal-name').value = 'first bay';
+    await captureReviewed(sb);
+    sb.click('region-proposal-submit');
+    assert.strictEqual(sb.ctx.__proposalPosts.length, 1, 'reviewed candidate submits once');
+    // No navigation at all: while the first POST is in flight the visitor
+    // starts reviewing a NEW candidate in the same mounted page.
+    sb.dom.get('region-proposal-name').value = 'second bay';
+    await captureReviewed(sb);
+    var pending = sb.ctx.__proposalPosts[0].deferred;
+    pending.resolve({ ok: true, status: 200, json: async function () {
+      return { proposalId: 7, proposalName: '#first-bay', revision: 1, status: 'pending' };
+    } });
+    await flush(); await flush();
+    // The old acknowledgement may be shown only as a transient status, never
+    // as the confirmation of the CURRENT candidate, and it must not rotate or
+    // consume the key of the pending second submission.
+    var conf = sb.dom.get('region-proposal-confirmation').textContent;
+    assert.ok(!/#first-bay/.test(conf),
+      'a superseded same-mount success must not write its acknowledgement as the current candidate confirmation: ' + conf);
+    // Submitting the locked newer candidate still posts exactly once with a
+    // working key, and its own completion confirms it.
+    sb.click('region-proposal-submit');
+    assert.strictEqual(sb.ctx.__proposalPosts.length, 2, 'the newer candidate still submits once after a superseded completion arrived');
+    var body = JSON.parse(sb.ctx.__proposalPosts[1].options.body);
+    assert.strictEqual(body.name, '#second bay', 'the newer submission posts the newer reviewed name');
+    sb.ctx.__proposalPosts[1].deferred.resolve({ ok: true, status: 200, json: async function () {
+      return { proposalId: 8, proposalName: '#second bay', revision: 1, status: 'pending' };
+    } });
+    await flush(); await flush();
+    assert.match(sb.confirmation(), /#second bay/, 'the owning completion confirms the current candidate');
+  });
+
+  caseOf('RED: a late failure for a superseded submission cannot overwrite current status', async function () {
+    var sb = buildSandbox();
+    installReader(sb.ctx, 'fast');
+    sb.init();
+    sb.fetchQueue.push(deferred());
+    sb.dom.get('region-proposal-paste').value = POLY_A;
+    sb.dom.get('region-proposal-name').value = 'first bay';
+    await captureReviewed(sb);
+    sb.click('region-proposal-submit');
+    // Same mount, no navigation: a new candidate review becomes current.
+    sb.dom.get('region-proposal-paste').value = POLY_B;
+    sb.dom.get('region-proposal-name').value = 'second bay';
+    await captureReviewed(sb);
+    var statusBefore = sb.status();
+    var pending = sb.ctx.__proposalPosts[0].deferred;
+    pending.resolve({ ok: false, status: 413, json: async function () { return { error: 'too many' }; } });
+    await flush(); await flush();
+    assert.strictEqual(sb.status(), statusBefore,
+      'a superseded failed completion must not rewrite the current review status');
+  });
+
+  caseOf('RED: two overlapping submissions keep per-request ownership', async function () {
+    var sb = buildSandbox();
+    installReader(sb.ctx, 'fast');
+    sb.init();
+    sb.fetchQueue.push(deferred());
+    sb.dom.get('region-proposal-paste').value = POLY_A;
+    sb.dom.get('region-proposal-name').value = 'first bay';
+    await captureReviewed(sb);
+    sb.click('region-proposal-submit');
+    var first = sb.ctx.__proposalPosts[0].deferred;
+    // Visitor re-checks a changed candidate and submits again while the first
+    // request is still in flight: both requests are outstanding at once.
+    sb.dom.get('region-proposal-name').value = 'second bay';
+    await captureReviewed(sb);
+    sb.click('region-proposal-submit');
+    assert.strictEqual(sb.ctx.__proposalPosts.length, 2, 'the newer reviewed candidate submits a second request');
+    var second = sb.ctx.__proposalPosts[1].deferred;
+    // Resolve them out of order: the LATER request completes first.
+    second.resolve({ ok: true, status: 200, json: async function () {
+      return { proposalId: 11, proposalName: '#second bay', revision: 1, status: 'pending' };
+    } });
+    await flush(); await flush();
+    assert.match(sb.confirmation(), /#second bay/, 'the owning later completion confirms its candidate');
+    first.resolve({ ok: true, status: 200, json: async function () {
+      return { proposalId: 10, proposalName: '#first-bay', revision: 1, status: 'pending' };
+    } });
+    await flush(); await flush();
+    assert.match(sb.confirmation(), /#second bay/, 'the earlier superseded completion must not overwrite the newer confirmation');
+    var conf = sb.dom.get('region-proposal-confirmation').textContent;
+    assert.ok(!/#first-bay/.test(conf), 'the superseded acknowledgement never appears as current: ' + conf);
   });
 
   caseOf('GREEN-side guard: clean reviewed candidate still submits exactly once with its key', async function () {
