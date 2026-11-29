@@ -164,3 +164,161 @@ func TestCanonicalApprovalEnforcesCapacityAtomically(t *testing.T) {
 		t.Errorf("approval below capacity must publish the normalized name, got %+v", published)
 	}
 }
+
+// TestCanonicalReopenRejectsNameClaimedAfterRejection proves that reopening a
+// rejected thread rechecks the canonical name rules in the SAME transaction:
+// if an approved region or another pending thread claimed the name while this
+// thread sat rejected, the reopen must conflict instead of stacking a second
+// live candidate for one name — the same uniqueness invariant Record and
+// Revise enforce.
+func TestCanonicalReopenRejectsNameClaimedAfterRejection(t *testing.T) {
+	srv := newTestAdminServer(t)
+	seeded := seedModeratedQueue(t, srv)
+	session, csrf := logModeratorIn(t, srv)
+
+	rejectedW := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/reject", srv.handleAdminProposalReject,
+		rejectionPayload(seeded.ProposalID, seeded.Revision, "needs a redraw"))
+	if rejectedW.Code != http.StatusOK {
+		t.Fatalf("seed rejection: want 200, got %d: %s", rejectedW.Code, rejectedW.Body.String())
+	}
+	rejected := decodeModerationResult(t, rejectedW)
+
+	// While rejected, the name is free: a fresh visitor thread claims it.
+	claimant, claimErr := srv.admin.RecordHashRegionProposal(
+		seeded.ProposalName, "", "claimed while rejected", barePolygonB(), "visitor-two")
+	if claimErr != nil {
+		t.Fatalf("second visitor claims the freed name: %v", claimErr)
+	}
+
+	reopened := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/reopen", srv.handleAdminProposalReopen,
+		decisionPayload(seeded.ProposalID, rejected.Revision))
+	if reopened.Code != http.StatusConflict {
+		t.Fatalf("reopen onto a name another pending thread holds: want 409, got %d: %s",
+			reopened.Code, reopened.Body.String())
+	}
+
+	// Atomicity: the refused reopen leaves the thread rejected at its revision.
+	settled, readErr := srv.admin.GetHashRegionProposal(seeded.ProposalID)
+	if readErr != nil {
+		t.Fatalf("read thread after refused reopen: %v", readErr)
+	}
+	if settled.Status != "rejected" || settled.Revision != rejected.Revision {
+		t.Errorf("refused reopen must leave the thread rejected at its revision, got %s r%d",
+			settled.Status, settled.Revision)
+	}
+
+	// The claim is later removed; the same reopen then succeeds, proving the
+	// refusal is the live name claim and not a permanent lockout.
+	if err := srv.admin.ReplaceHashRegionDefinitions(
+		[]admindb.HashRegionDefinition{{Name: "#coast", GeometryJSON: barePolygonB()}}); err != nil {
+		t.Fatalf("reseed approved set: %v", err)
+	}
+	// Dropping the claimant from pending requires a decision on it; reject it.
+	rejectClaimW := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/reject", srv.handleAdminProposalReject,
+		rejectionPayload(claimant.ProposalID, claimant.Revision, "yielded the name"))
+	if rejectClaimW.Code != http.StatusOK {
+		t.Fatalf("reject the claimant: want 200, got %d: %s", rejectClaimW.Code, rejectClaimW.Body.String())
+	}
+	retry := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/reopen", srv.handleAdminProposalReopen,
+		decisionPayload(seeded.ProposalID, rejected.Revision))
+	if retry.Code != http.StatusOK {
+		t.Fatalf("reopen once the name frees: want 200, got %d: %s", retry.Code, retry.Body.String())
+	}
+	revived := decodeModerationResult(t, retry)
+	if revived.Status != "pending" || revived.Revision != rejected.Revision {
+		t.Errorf("successful reopen restores the same version, got %s r%d", revived.Status, revived.Revision)
+	}
+}
+
+// TestCanonicalReopenRespectsPendingCapacity proves reopening cannot smuggle a
+// thread back into an already-full pending queue: the 200-thread cap Record
+// enforces must be rechecked inside the reopen transaction, or visitors plus
+// admins can push the queue past its bound through the moderation door.
+func TestCanonicalReopenRespectsPendingCapacity(t *testing.T) {
+	srv := newTestAdminServer(t)
+	seeded := seedModeratedQueue(t, srv)
+	session, csrf := logModeratorIn(t, srv)
+
+	rejectedW := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/reject", srv.handleAdminProposalReject,
+		rejectionPayload(seeded.ProposalID, seeded.Revision, "parked outside the queue"))
+	if rejectedW.Code != http.StatusOK {
+		t.Fatalf("seed rejection: want 200, got %d: %s", rejectedW.Code, rejectedW.Body.String())
+	}
+	rejected := decodeModerationResult(t, rejectedW)
+
+	// Fill the pending queue to exactly its canonical cap. The store-side cap
+	// is unexported, so it is mirrored here and pinned by an explicit probe:
+	// one more than the mirror must already be refused at submission time,
+	// which proves the fill loop stopped at the real bound.
+	const pendingCap = 200
+	probeOverflow, probeErr := srv.admin.RecordHashRegionProposal(
+		"#cap-probe", "", "probe", barePolygonA(), "cap-probe")
+	if probeErr != nil {
+		t.Fatalf("seed cap probe: %v", probeErr)
+	}
+	for i := 0; i < pendingCap-2; i++ {
+		name := fmt.Sprintf("#filler %03d", i)
+		if _, fillErr := srv.admin.RecordHashRegionProposal(
+			name, "", "filler", barePolygonA(), fmt.Sprintf("filler-%03d", i)); fillErr != nil {
+			t.Fatalf("fill pending queue to %d: %v", i+2, fillErr)
+		}
+	}
+	if _, overErr := srv.admin.RecordHashRegionProposal(
+		"#cap-overflow", "", "overflow", barePolygonA(), "cap-overflow"); overErr == nil {
+		t.Fatalf("pending cap mirror is wrong: a %dth thread was accepted (probe still pending)", pendingCap)
+	}
+	if _, dropErr := srv.admin.RejectHashRegionProposal(
+		probeOverflow.ProposalID, probeOverflow.Revision, "probe released", 8, "admin-two"); dropErr != nil {
+		t.Fatalf("release the cap probe: %v", dropErr)
+	}
+
+	reopened := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/reopen", srv.handleAdminProposalReopen,
+		decisionPayload(seeded.ProposalID, rejected.Revision))
+	if reopened.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("reopen into a full pending queue: want 413, got %d: %s",
+			reopened.Code, reopened.Body.String())
+	}
+
+	settled, readErr := srv.admin.GetHashRegionProposal(seeded.ProposalID)
+	if readErr != nil {
+		t.Fatalf("read thread after refused reopen: %v", readErr)
+	}
+	if settled.Status != "rejected" || settled.Revision != rejected.Revision {
+		t.Errorf("refused reopen must leave the thread rejected at its revision, got %s r%d",
+			settled.Status, settled.Revision)
+	}
+
+	// One pending slot freed by approving a filler: the same reopen succeeds.
+	queueW := getModeration(t, srv, session, "/api/admin/proposals/hash-regions",
+		srv.handleAdminProposalQueue)
+	if decodeQueuePage(t, queueW).PendingCount != pendingCap {
+		t.Fatalf("queue must sit at its cap before retry, got %d",
+			decodeQueuePage(t, queueW).PendingCount)
+	}
+	page := decodeQueuePage(t, queueW)
+	if len(page.Proposals) == 0 {
+		t.Fatalf("expected pending proposals in the queue page")
+	}
+	filler := page.Proposals[0]
+	approveW := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/approve", srv.handleAdminProposalApprove,
+		decisionPayload(filler.ProposalID, filler.Revision))
+	if approveW.Code != http.StatusOK {
+		t.Fatalf("approve one filler to free a slot: want 200, got %d: %s", approveW.Code, approveW.Body.String())
+	}
+	retry := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/reopen", srv.handleAdminProposalReopen,
+		decisionPayload(seeded.ProposalID, rejected.Revision))
+	if retry.Code != http.StatusOK {
+		t.Fatalf("reopen with a free pending slot: want 200, got %d: %s", retry.Code, retry.Body.String())
+	}
+	if decodeModerationResult(t, retry).Status != "pending" {
+		t.Errorf("retry reopen must restore pending")
+	}
+}
