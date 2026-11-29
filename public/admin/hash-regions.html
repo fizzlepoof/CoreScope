@@ -122,6 +122,54 @@
       </div>
     </section>
 
+    <section class="admin-section proposal-review" id="proposal-review-section" aria-labelledby="proposal-review-heading">
+      <h2 id="proposal-review-heading">Public region proposals</h2>
+      <p id="proposal-queue-status" class="admin-note" role="status" aria-live="polite">Loading proposal queue…</p>
+      <div id="proposal-queue-list" class="proposal-queue-list" aria-live="polite"></div>
+
+      <div class="proposal-moderation-grid">
+        <div class="proposal-moderation-col">
+          <h3>Decision</h3>
+          <p id="proposal-selected-status" class="admin-note" role="status" aria-live="polite">Select a proposal thread to review it.</p>
+          <div class="proposal-action-row">
+            <button type="button" class="btn-primary" id="proposal-approve-btn" disabled>Approve</button>
+            <button type="button" class="btn-secondary" id="proposal-reopen-btn" disabled>Reopen</button>
+          </div>
+          <label for="proposal-reject-reason">Rejection reason (required, admin-only history)</label>
+          <textarea id="proposal-reject-reason" rows="3" maxlength="2000" placeholder="Explain why this proposal is rejected."></textarea>
+          <button type="button" class="btn-secondary" id="proposal-reject-btn" disabled>Reject with reason</button>
+
+          <h3>Correction (new version)</h3>
+          <label for="proposal-revise-name">Proposal name</label>
+          <input type="text" id="proposal-revise-name" maxlength="64" placeholder="#region-name" disabled>
+          <label for="proposal-revise-parent">Parent region (optional)</label>
+          <select id="proposal-revise-parent" disabled><option value="">No parent</option></select>
+          <label for="proposal-revise-note">Proposal note</label>
+          <textarea id="proposal-revise-note" rows="3" maxlength="2000" disabled></textarea>
+          <button type="button" class="btn-secondary" id="proposal-revise-btn" disabled>Save correction as new version</button>
+
+          <h3>Redaction</h3>
+          <p class="admin-note">Redaction masks free text permanently and keeps a redaction event. Reasons on redaction events stay visible.</p>
+          <div class="proposal-action-row">
+            <button type="button" class="btn-secondary" id="proposal-redact-note-btn" disabled>Redact head note</button>
+            <button type="button" class="btn-secondary" id="proposal-event-redact-btn" disabled>Redact selected event</button>
+          </div>
+          <p id="proposal-decision-status" class="admin-note" role="status" aria-live="polite"></p>
+        </div>
+        <div class="proposal-moderation-col">
+          <h3>Discussion (admin-only)</h3>
+          <form id="proposal-comment-form">
+            <label for="proposal-comment-input">Comment</label>
+            <textarea id="proposal-comment-input" rows="3" maxlength="2000" placeholder="Admin-only comment on this thread." disabled></textarea>
+            <button type="submit" class="btn-secondary" disabled>Add comment</button>
+          </form>
+          <h3>Thread history</h3>
+          <p id="proposal-history-status" class="admin-note" role="status" aria-live="polite">No thread selected.</p>
+          <ul id="proposal-history-list" class="proposal-history-list"></ul>
+        </div>
+      </div>
+    </section>
+
     <div class="region-save-bar">
       <button class="btn-primary" id="save-regions-btn" type="button" disabled>Save changes</button>
       <span id="save-status" role="status" aria-live="polite"></span>

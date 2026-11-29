@@ -169,6 +169,51 @@
     return generation === currentGeneration && mode === currentMode && text === currentText;
   }
 
+  var PROPOSAL_ACTIONS = ['approve', 'reject', 'reopen', 'revise', 'comment', 'redact'];
+
+  function proposalQueueSummary(queue) {
+    queue = queue || {};
+    var pending = Number(queue.pendingCount || 0);
+    var total = Number(queue.total || 0);
+    if (!total) return 'No proposal threads recorded.';
+    return 'Pending proposals: ' + pending + ' of ' + total + ' recorded.';
+  }
+
+  function proposalDisplayNote(proposal) {
+    proposal = proposal || {};
+    if (proposal.noteRedacted) return 'Note redacted.';
+    return String(proposal.note || '');
+  }
+
+  function proposalEventTombstone(event) {
+    event = event || {};
+    if (event.redacted) return '[redacted — reason retained in this row]';
+    return String(event.note || '');
+  }
+
+  function proposalEventView(event) {
+    event = event || {};
+    return [String(event.kind || ''), String(event.actorLabel || ''), proposalEventTombstone(event)];
+  }
+
+  function proposalHistoryPath(proposalId) {
+    var id = String(proposalId == null ? '' : proposalId);
+    if (!/^\d+$/.test(id)) throw new Error('Proposal history requires a numeric thread id.');
+    return '/api/admin/proposals/hash-regions/' + id;
+  }
+
+  function proposalActionPath(action) {
+    var name = String(action || '');
+    if (PROPOSAL_ACTIONS.indexOf(name) === -1) throw new Error('unknown moderation action: ' + name);
+    return '/api/admin/proposals/hash-regions/' + name;
+  }
+
+  function proposalDecisionText(result) {
+    result = result || {};
+    return 'Thread ' + String(result.proposalName || '') + ' settled as ' + String(result.status || '') +
+      ' at revision ' + Number(result.revision || 0) + '.';
+  }
+
   return {
     MAX_PAYLOAD_BYTES: MAX_PAYLOAD_BYTES,
     normalize: normalize,
@@ -185,6 +230,14 @@
     payloadByteStatus: payloadByteStatus,
     backupImportSummary: backupImportSummary,
     isCurrentBackupPreview: isCurrentBackupPreview,
+    PROPOSAL_ACTIONS: PROPOSAL_ACTIONS,
+    proposalQueueSummary: proposalQueueSummary,
+    proposalDisplayNote: proposalDisplayNote,
+    proposalEventTombstone: proposalEventTombstone,
+    proposalEventView: proposalEventView,
+    proposalHistoryPath: proposalHistoryPath,
+    proposalActionPath: proposalActionPath,
+    proposalDecisionText: proposalDecisionText,
   };
 });
 
@@ -233,6 +286,29 @@
   var backupPreviewText = '';
   var backupPreviewMode = '';
   var backupValidationGeneration = 0;
+  var proposalQueueStatus = document.getElementById('proposal-queue-status');
+  var proposalQueueList = document.getElementById('proposal-queue-list');
+  var proposalSelectedStatus = document.getElementById('proposal-selected-status');
+  var proposalApproveBtn = document.getElementById('proposal-approve-btn');
+  var proposalRejectBtn = document.getElementById('proposal-reject-btn');
+  var proposalReopenBtn = document.getElementById('proposal-reopen-btn');
+  var proposalRejectReason = document.getElementById('proposal-reject-reason');
+  var proposalReviseName = document.getElementById('proposal-revise-name');
+  var proposalReviseParent = document.getElementById('proposal-revise-parent');
+  var proposalReviseNote = document.getElementById('proposal-revise-note');
+  var proposalReviseBtn = document.getElementById('proposal-revise-btn');
+  var proposalRedactNoteBtn = document.getElementById('proposal-redact-note-btn');
+  var proposalEventRedactBtn = document.getElementById('proposal-event-redact-btn');
+  var proposalDecisionStatus = document.getElementById('proposal-decision-status');
+  var proposalCommentForm = document.getElementById('proposal-comment-form');
+  var proposalCommentInput = document.getElementById('proposal-comment-input');
+  var proposalHistoryStatus = document.getElementById('proposal-history-status');
+  var proposalHistoryList = document.getElementById('proposal-history-list');
+  var selectedProposal = null;
+  var expectedRevision = 0;
+  var selectedEvent = null;
+  var approvedBoundaries = [];
+  var proposalLayer = null;
 
   function payloadObject() {
     return { hashRegionDefinitions: definitions.map(function (definition) {
@@ -798,6 +874,187 @@
     }).then(initMap);
   }
 
+  function renderProposalRows(queue) {
+    while (proposalQueueList.firstChild) proposalQueueList.removeChild(proposalQueueList.firstChild);
+    (queue.proposals || []).forEach(function (proposal) {
+      var card = document.createElement('article');
+      card.className = 'proposal-thread-card' + (proposal.status === 'pending' ? '' : ' is-decided');
+      if (selectedProposal && selectedProposal.proposalId === proposal.proposalId) card.classList.add('is-selected');
+      var head = document.createElement('div');
+      head.className = 'proposal-thread-head';
+      var title = document.createElement('strong');
+      title.textContent = proposal.proposalName + (proposal.parentName ? ' → ' + proposal.parentName : '');
+      head.appendChild(title);
+      var select = document.createElement('button');
+      select.type = 'button';
+      select.className = 'btn-secondary';
+      select.textContent = 'Review';
+      select.addEventListener('click', function () { selectProposalThread(proposal); });
+      head.appendChild(select);
+      card.appendChild(head);
+      var noteLine = document.createElement('p');
+      noteLine.className = 'proposal-thread-meta';
+      noteLine.textContent = core.proposalDisplayNote(proposal) || 'No visitor note.';
+      card.appendChild(noteLine);
+      var meta = document.createElement('p');
+      meta.className = 'proposal-thread-meta';
+      meta.textContent = proposal.status + ' · revision ' + proposal.revision + ' · submitted ' + String(proposal.submittedAt || '');
+      card.appendChild(meta);
+      proposalQueueList.appendChild(card);
+    });
+  }
+
+  function loadProposalQueue() {
+    return fetchJSON('/api/admin/proposals/hash-regions').then(function (queue) {
+      proposalQueueStatus.textContent = core.proposalQueueSummary(queue);
+      approvedBoundaries = queue.approved || [];
+      renderProposalRows(queue);
+      refreshParentOptions();
+    }).catch(function (error) {
+      if (error.message === 'not logged in') throw error;
+      proposalQueueStatus.textContent = 'Proposal queue unavailable: ' + (error.message || String(error));
+    });
+  }
+
+  function refreshParentOptions() {
+    var selected = proposalReviseParent.value;
+    while (proposalReviseParent.firstChild) proposalReviseParent.removeChild(proposalReviseParent.firstChild);
+    var none = document.createElement('option');
+    none.value = '';
+    none.textContent = 'No parent';
+    proposalReviseParent.appendChild(none);
+    approvedBoundaries.forEach(function (region) {
+      if (proposalReviseName.value && region.name === proposalReviseName.value) return;
+      var option = document.createElement('option');
+      option.value = region.name;
+      option.textContent = region.name;
+      proposalReviseParent.appendChild(option);
+    });
+    Array.prototype.some.call(proposalReviseParent.options, function (option) {
+      if (option.value === selected) { option.selected = true; return true; }
+      return false;
+    });
+  }
+
+  function renderProposalHistory(events) {
+    while (proposalHistoryList.firstChild) proposalHistoryList.removeChild(proposalHistoryList.firstChild);
+    selectedEvent = null;
+    proposalEventRedactBtn.disabled = true;
+    events.forEach(function (event) {
+      var item = document.createElement('li');
+      item.addEventListener('click', function () {
+        Array.prototype.forEach.call(proposalHistoryList.children, function (row) { row.classList.remove('is-selected'); });
+        item.classList.add('is-selected');
+        selectedEvent = event;
+        proposalEventRedactBtn.disabled = !selectedProposal || selectedEvent.redacted;
+      });
+      var view = core.proposalEventView(event);
+      var kind = document.createElement('span');
+      kind.className = 'proposal-history-kind';
+      kind.textContent = view[0] + ' · r' + event.revision;
+      item.appendChild(kind);
+      var actor = document.createElement('span');
+      actor.className = 'proposal-history-actor';
+      actor.textContent = (event.actorType === 'admin' ? view[1] : 'visitor') + ' · ' + String(event.snapshotName || '');
+      item.appendChild(actor);
+      var note = document.createElement('span');
+      note.className = 'proposal-history-note';
+      note.textContent = view[2];
+      item.appendChild(note);
+      proposalHistoryList.appendChild(item);
+    });
+  }
+
+  function loadProposalHistory(proposalId) {
+    return fetchJSON(core.proposalHistoryPath(proposalId)).then(function (page) {
+      proposalHistoryStatus.textContent = 'Thread history: ' + Number(page.total || 0) + ' permanent events.';
+      renderProposalHistory(page.events || []);
+    }).catch(function (error) {
+      proposalHistoryStatus.textContent = 'History unavailable: ' + (error.message || String(error));
+    });
+  }
+
+  function setProposalControlsEnabled(enabled) {
+    [proposalApproveBtn, proposalRejectBtn, proposalReopenBtn, proposalReviseBtn, proposalRedactNoteBtn, proposalCommentInput, proposalCommentForm.querySelector('button')].forEach(function (control) {
+      control.disabled = !enabled;
+    });
+    proposalReviseName.disabled = !enabled;
+    proposalReviseParent.disabled = !enabled;
+    proposalReviseNote.disabled = !enabled;
+    if (!enabled) proposalEventRedactBtn.disabled = true;
+  }
+
+  function selectProposalThread(proposal) {
+    selectedProposal = proposal;
+    expectedRevision = Number(proposal.revision || 0);
+    selectedEvent = null;
+    proposalSelectedStatus.textContent = 'Reviewing ' + proposal.proposalName + ' at revision ' + expectedRevision + ' (' + proposal.status + ').';
+    proposalReviseName.value = proposal.proposalName;
+    refreshParentOptions();
+    if (proposal.parentName) {
+      Array.prototype.some.call(proposalReviseParent.options, function (option) {
+        if (option.value === proposal.parentName) { option.selected = true; return true; }
+        return false;
+      });
+    }
+    proposalReviseNote.value = core.proposalDisplayNote(proposal);
+    proposalRejectReason.value = '';
+    proposalCommentInput.value = '';
+    setProposalControlsEnabled(true);
+    renderProposalGeometry(proposal);
+    return loadProposalHistory(proposal.proposalId);
+  }
+
+  function renderProposalGeometry(proposal) {
+    if (!proposalLayer) proposalLayer = L.layerGroup().addTo(map);
+    proposalLayer.clearLayers();
+    var geometryJson = String(proposal.geometryJson || '');
+    if (!geometryJson) {
+      proposalSelectedStatus.textContent += ' No stored boundary for this thread.';
+      return;
+    }
+    try {
+      var proposalGeometry = JSON.parse(geometryJson);
+      L.geoJSON(proposalGeometry, {
+        style: { color: leafletColor('--region-scope-proposal-color', '#c05621'), weight: 3, fillOpacity: 0.18 },
+      }).addTo(proposalLayer);
+      var bounds = null;
+      approvedBoundaries.forEach(function (region) {
+        if (!region.geometryJson) return;
+        try {
+          var layer = L.geoJSON(JSON.parse(region.geometryJson), {
+            style: { color: leafletColor('--accent', 'currentColor'), weight: 1, fillOpacity: 0.05 },
+          }).addTo(proposalLayer);
+          bounds = bounds ? bounds.extend(layer.getBounds()) : layer.getBounds();
+        } catch (_) { /* a malformed approved boundary never blocks queue review */ }
+      });
+      var candidateBounds = L.geoJSON(proposalGeometry).getBounds();
+      bounds = bounds ? bounds.extend(candidateBounds) : candidateBounds;
+      if (bounds.isValid()) map.fitBounds(bounds, { padding: [20, 20] });
+    } catch (error) {
+      proposalSelectedStatus.textContent += ' Stored boundary could not be parsed: ' + (error.message || String(error));
+    }
+  }
+
+  function setProposalDecisionStatus(message) {
+    proposalDecisionStatus.textContent = message;
+  }
+
+  function postModerationAction(action, payload) {
+    if (!selectedProposal) return Promise.resolve();
+    var body = Object.assign({ proposalId: selectedProposal.proposalId, expectedRevision: expectedRevision }, payload || {});
+    return fetchJSON(core.proposalActionPath(action), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).then(function (result) {
+      setProposalDecisionStatus(result.status ? core.proposalDecisionText(result) : 'Saved at revision ' + Number(result.revision || 0) + '.');
+      return loadProposalQueue();
+    }).catch(function (error) {
+      setProposalDecisionStatus('Moderation failed: ' + (error.message || String(error)));
+    });
+  }
+
   function loadRegions() {
     return fetchJSON('/api/admin/hash-regions').then(function (body) {
       cancelDrawing();
@@ -989,11 +1246,54 @@
     }).then(function () { updatePayloadStatus(); });
   });
 
+  proposalApproveBtn.addEventListener('click', function () { postModerationAction('approve', {}); });
+  proposalReopenBtn.addEventListener('click', function () { postModerationAction('reopen', {}); });
+  proposalRejectBtn.addEventListener('click', function () {
+    var reason = String(proposalRejectReason.value || '').trim();
+    if (!reason) {
+      setProposalDecisionStatus('Rejection requires an administrator-written reason.');
+      return;
+    }
+    postModerationAction('reject', { reason: reason }).then(function () { proposalRejectReason.value = ''; });
+  });
+  proposalReviseBtn.addEventListener('click', function () {
+    postModerationAction('revise', {
+      proposalName: core.normalize(proposalReviseName.value),
+      parentName: proposalReviseParent.value || '',
+      note: String(proposalReviseNote.value || '').trim(),
+      geometry: selectedProposal && selectedProposal.geometryJson ? JSON.parse(selectedProposal.geometryJson) : null,
+    });
+  });
+  proposalRedactNoteBtn.addEventListener('click', function () { postModerationAction('redact', {}); });
+  proposalEventRedactBtn.addEventListener('click', function () {
+    if (!selectedEvent) return;
+    fetchJSON('/api/admin/proposals/hash-regions/event-redact', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proposalId: selectedProposal.proposalId, eventId: selectedEvent.eventId }),
+    }).then(function (result) {
+      setProposalDecisionStatus('Event redacted at revision ' + Number(result.revision || 0) + '.');
+      return loadProposalHistory(selectedProposal.proposalId);
+    }).catch(function (error) {
+      setProposalDecisionStatus('Redaction failed: ' + (error.message || String(error)));
+    });
+  });
+  proposalCommentForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var comment = String(proposalCommentInput.value || '').trim();
+    if (!comment) {
+      setProposalDecisionStatus('A comment needs text before it is added.');
+      return;
+    }
+    postModerationAction('comment', { comment: comment }).then(function () { proposalCommentInput.value = ''; });
+  });
+
   loadCounties();
   Promise.all([fetchJSON('/api/admin/me'), loadRegions(), loadMapConfig()]).then(function (results) {
     window.renderAccountMenu(results[0]);
   }).then(function () {
     document.body.classList.add('authed');
+    return loadProposalQueue();
   }).catch(function (error) {
     if (error.message !== 'not logged in') {
       console.error('[admin-hash-regions]', error);

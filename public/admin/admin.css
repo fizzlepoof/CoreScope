@@ -226,3 +226,22 @@ body.auth-gated.authed { visibility: visible; }
   .region-card-actions { flex-direction: row; }
   .boundary-layout { grid-template-columns: 1fr; }
 }
+.proposal-queue-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.proposal-thread-card { border: 1px solid var(--border); border-left: 5px solid var(--region-scope-proposal-color, var(--accent)); border-radius: 6px; padding: 10px 12px; background: var(--card-bg); }
+.proposal-thread-card.is-selected { border-color: var(--accent); }
+.proposal-thread-card.is-decided { border-left-color: var(--text-muted); }
+.proposal-thread-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.proposal-thread-head button { margin-inline-start: auto; }
+.proposal-thread-meta { color: var(--text-muted); font-size: 12px; margin: 4px 0 0; }
+.proposal-moderation-grid { display: grid; grid-template-columns: minmax(320px, 1fr) minmax(320px, 1fr); gap: 18px; margin-top: 16px; }
+.proposal-moderation-col { display: flex; flex-direction: column; gap: 8px; }
+.proposal-moderation-col label { color: var(--text-muted); font-size: 12px; font-weight: 600; }
+.proposal-moderation-col input, .proposal-moderation-col select, .proposal-moderation-col textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--input-bg); color: var(--text); font: inherit; }
+.proposal-moderation-col textarea { min-height: 68px; resize: vertical; }
+.proposal-action-row { display: flex; gap: 8px; }
+.proposal-history-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; }
+.proposal-history-list li { border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; font-size: 12px; cursor: pointer; background: var(--card-bg); }
+.proposal-history-list li.is-selected { border-color: var(--accent); }
+.proposal-history-kind { font-weight: 600; color: var(--text); }
+.proposal-history-actor, .proposal-history-note { display: block; color: var(--text-muted); margin-top: 2px; overflow-wrap: anywhere; }
+@media (max-width: 850px) { .proposal-moderation-grid { grid-template-columns: 1fr; } }
