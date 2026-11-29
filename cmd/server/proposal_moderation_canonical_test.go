@@ -261,7 +261,9 @@ func TestCanonicalReopenRespectsPendingCapacity(t *testing.T) {
 	if probeErr != nil {
 		t.Fatalf("seed cap probe: %v", probeErr)
 	}
-	for i := 0; i < pendingCap-2; i++ {
+	// Paths: seeded thread (rejected below), probe, then fillers. The cap
+	// counts only PENDING rows, so the rejected seed is not in the count.
+	for i := 0; i < pendingCap-1; i++ {
 		name := fmt.Sprintf("#filler %03d", i)
 		if _, fillErr := srv.admin.RecordHashRegionProposal(
 			name, "", "filler", barePolygonA(), fmt.Sprintf("filler-%03d", i)); fillErr != nil {
