@@ -454,9 +454,11 @@
     var status = element('propose-status');
     var confirmation = element('propose-confirmation');
     var submitBtn = element('propose-submit');
+    reviewedProposalSnapshot = '';
     proposalLiveSubmissionSnapshot = '';
     if (submitBtn) submitBtn.disabled = true;
     confirmation.textContent = '';
+    var pastedActive = trim(element('propose-paste').value);
     var text = proposalInputText();
     if (!text) {
       renderProposalPreview(null);
@@ -466,14 +468,11 @@
     try {
       var view = RegionProposalHelpers.buildProposalCandidate(text,
         element('propose-name').value, proposalParentValue(), element('propose-note').value,
-        definitions, RegionScopeHelpers);
+        definitions);
       renderProposalPreview(view.candidate.geometry);
       fitProposalBounds(view.preview.bounds);
       var problemText = view.problems.length ? ' Resolve these before submitting: ' + view.problems.join('; ') : '';
-      var countyAdvisory = countyModeOn && countySelection.length && view.problems.some(function (problem) {
-        return problem.indexOf('size cap') >= 0;
-      }) ? ' Remove counties until the combined geometry fits the proposal size cap.' : '';
-      var pastedActive = String(element('propose-paste').value || '').trim();
+      var countyAdvisory = '';
       if (countySelection.length && pastedActive) {
         countyAdvisory = ' The pasted GeoJSON is the active candidate: clear it to use the county selection instead (inputs are not merged).';
       } else if (countySelection.length && !countyModeOn) {
@@ -489,7 +488,9 @@
       return view;
     } catch (error) {
       renderProposalPreview(null);
-      status.textContent = 'Cannot preview the proposal: ' + error.message;
+      var countyLimitHelp = !pastedActive && countyModeOn && countySelection.length && /size cap|too many|work limit/i.test(error.message)
+        ? ' Select fewer counties and preview again.' : '';
+      status.textContent = 'Cannot preview the proposal: ' + error.message + countyLimitHelp;
       return null;
     }
   }
@@ -697,16 +698,17 @@
             '<section class="propose-form-card" aria-labelledby="propose-form-title">' +
               '<h3 id="propose-form-title">Proposal details</h3>' +
               '<form id="propose-form">' +
+                '<p class="propose-help" id="propose-privacy">Do not include personal information or secrets in the name, note, pasted GeoJSON, or uploaded file. Administrators can see your note while the proposal is pending. If approved, the note can become the public region description.</p>' +
                 '<label for="propose-name">Region name</label>' +
-                '<input id="propose-name" name="name" type="text" required>' +
+                '<input id="propose-name" name="name" type="text" aria-describedby="propose-privacy" required>' +
                 '<label for="propose-parent">Optional approved parent region</label>' +
                 '<select id="propose-parent"><option value="">No parent</option></select>' +
                 '<label for="propose-note">Optional note (max 2000 characters)</label>' +
-                '<textarea id="propose-note" name="note" rows="3"></textarea>' +
+                '<textarea id="propose-note" name="note" rows="3" aria-describedby="propose-privacy"></textarea>' +
                 '<label for="propose-paste">Paste GeoJSON</label>' +
-                '<textarea id="propose-paste" name="paste" rows="4" spellcheck="false"></textarea>' +
+                '<textarea id="propose-paste" name="paste" rows="4" spellcheck="false" aria-describedby="propose-privacy"></textarea>' +
                 '<label for="propose-file">Or choose a GeoJSON file</label>' +
-                '<input id="propose-file" name="file" type="file" accept=".json,.geojson,application/json">' +
+                '<input id="propose-file" name="file" type="file" accept=".json,.geojson,application/json" aria-describedby="propose-privacy">' +
                 '<button type="button" class="btn-secondary propose-county-toggle" id="propose-county-mode" aria-pressed="false">Select U.S. counties</button>' +
                 '<p class="propose-help" id="propose-county-help" aria-live="polite"></p>' +
                 '<div class="propose-county-picker" id="propose-county-picker" hidden>' +
