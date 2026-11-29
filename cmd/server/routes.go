@@ -80,6 +80,9 @@ type Server struct {
 	// meshcore.db — so it does not affect the read-only invariant enforced
 	// by readonly_invariant_test.go.
 	admin *admindb.Store
+	// Tests may schedule a publish after the editor reads or commits its list,
+	// before the HTTP response. Set before serving; nil in production.
+	afterHashRegionEditorDefinitions func()
 
 	// In-memory per-username login failure tracking for the admin login
 	// endpoint (see admin_auth.go). Not persisted, not shared across
@@ -4183,6 +4186,9 @@ func (s *Server) handleAdminGetHashRegions(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, "failed to read hash regions")
 		return
 	}
+	if s.afterHashRegionEditorDefinitions != nil {
+		s.afterHashRegionEditorDefinitions()
+	}
 	saveRevision, err := s.admin.GetHashRegionsSaveRevision()
 	if err != nil {
 		log.Printf("[hash-regions] save revision load failed: %v", err)
@@ -4279,6 +4285,9 @@ func (s *Server) handleAdminPutHashRegions(w http.ResponseWriter, r *http.Reques
 			log.Printf("[hash-regions] save definitions failed: %v", err)
 			writeError(w, http.StatusInternalServerError, "failed to save hash regions")
 			return
+		}
+		if s.afterHashRegionEditorDefinitions != nil {
+			s.afterHashRegionEditorDefinitions()
 		}
 		saveRevision, err := s.admin.GetHashRegionsSaveRevision()
 		if err != nil {

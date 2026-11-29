@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gorilla/mux"
 	"github.com/meshcore-analyzer/admindb"
 )
 
@@ -79,6 +80,126 @@ func approvedDefinitionNames(t *testing.T, srv *Server) map[string]admindb.HashR
 		byName[definition.Name] = definition
 	}
 	return byName
+}
+
+func TestEditorResponseKeepsDefinitionsWithTheirSaveRevision(t *testing.T) {
+	const editorPath = "/api/admin/hash-regions"
+	for _, tc := range []struct {
+		name      string
+		method    string
+		tokenless bool
+	}{
+		{name: "GET", method: http.MethodGet},
+		{name: "PUT", method: http.MethodPut},
+		{name: "tokenless structured PUT", method: http.MethodPut, tokenless: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTestAdminServer(t)
+			pending := seedModeratedQueue(t, srv)
+			session, csrf := logModeratorIn(t, srv)
+			srv.cfg = &Config{}
+			srv.perfStats = &PerfStats{Endpoints: make(map[string]*EndpointPerf)}
+			router := mux.NewRouter()
+			srv.RegisterRoutes(router)
+			visit := func(method, path string, body []byte) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(method, path, strings.NewReader(string(body)))
+				req.AddCookie(session)
+				if method != http.MethodGet {
+					req.AddCookie(csrf)
+					req.Header.Set(adminCSRFHeaderName, csrf.Value)
+				}
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, req)
+				return w
+			}
+			decode := func(w *httptest.ResponseRecorder) editorSnapshot {
+				t.Helper()
+				var snapshot editorSnapshot
+				if w.Code != http.StatusOK {
+					t.Fatalf("editor status = %d, want 200: %s", w.Code, w.Body.String())
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &snapshot); err != nil {
+					t.Fatal(err)
+				}
+				return snapshot
+			}
+			encode := func(v any) []byte {
+				t.Helper()
+				body, err := json.Marshal(v)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return body
+			}
+			liveRevision := func() int64 {
+				t.Helper()
+				rev, err := srv.admin.GetHashRegionsSaveRevision()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return rev
+			}
+
+			before := decode(visit(http.MethodGet, editorPath, nil))
+			wantRevision, wantDescription := before.SaveRevision, "orientation"
+			var body []byte
+			if tc.method == http.MethodPut {
+				wantRevision++ // the successful PUT creates exactly one revision
+				wantDescription = "edited description"
+				before.HashRegionDefinitions[0].Description = wantDescription
+				if tc.tokenless {
+					body = encode(struct {
+						HashRegionDefinitions []hashRegionDefinitionPayload `json:"hashRegionDefinitions"`
+					}{before.HashRegionDefinitions})
+				} else {
+					body = encode(before)
+				}
+			}
+
+			// Run a real approval after the editor has read or committed the list,
+			// but before it responds. No scheduler ordering or sleep is involved.
+			interleaved := false
+			srv.afterHashRegionEditorDefinitions = func() {
+				if interleaved {
+					return
+				}
+				interleaved = true
+				if got := liveRevision(); got != wantRevision {
+					t.Fatalf("revision immediately before approval = %d, want %d", got, wantRevision)
+				}
+				approval := visit(http.MethodPost, "/api/admin/proposals/hash-regions/approve",
+					[]byte(decisionPayload(pending.ProposalID, pending.Revision)))
+				if approval.Code != http.StatusOK {
+					t.Fatalf("interleaved approval status = %d, want 200: %s", approval.Code, approval.Body.String())
+				}
+			}
+			response := decode(visit(tc.method, editorPath, body))
+			if !interleaved || liveRevision() != wantRevision+1 {
+				t.Fatal("approval did not publish a newer revision during the editor request")
+			}
+			defs := response.HashRegionDefinitions
+			if len(defs) != 1 || defs[0].Name != "#coast" || defs[0].Description != wantDescription {
+				t.Fatalf("editor did not return its pre-approval definition content: %+v", defs)
+			}
+			if response.SaveRevision != wantRevision {
+				t.Errorf("pre-approval definitions carry revision %d, want their own revision %d", response.SaveRevision, wantRevision)
+			}
+			published, ok := approvedDefinitionNames(t, srv)[pending.ProposalName]
+			if !ok || published.ParentName != "#coast" || published.GeometryJSON == "" {
+				t.Fatalf("approval did not persist the expected region before replay: %+v", published)
+			}
+
+			// Echo the exact returned pair as a full replace, just as the editor
+			// does. It must conflict rather than erase the published definition.
+			replay := visit(http.MethodPut, editorPath, encode(response))
+			if replay.Code != http.StatusConflict {
+				t.Errorf("save with the pre-approval snapshot = %d, want 409: %s", replay.Code, replay.Body.String())
+			}
+			if got := approvedDefinitionNames(t, srv)[pending.ProposalName]; got != published {
+				t.Errorf("save with stale definitions erased or altered the approved region: got %+v, want %+v", got, published)
+			}
+		})
+	}
 }
 
 func TestOrdinaryEditorSaveCannotEraseAJustApprovedProposal(t *testing.T) {
