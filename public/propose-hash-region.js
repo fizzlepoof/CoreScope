@@ -690,7 +690,7 @@
                 '<input id="propose-file" name="file" type="file" accept=".json,.geojson,application/json">' +
                 '<button type="button" class="btn-secondary propose-county-toggle" id="propose-county-mode" aria-pressed="false">Select U.S. counties</button>' +
                 '<p class="propose-help" id="propose-county-help" aria-live="polite"></p>' +
-                '<div class="propose-county-picker" hidden>' +
+                '<div class="propose-county-picker" id="propose-county-picker" hidden>' +
                   '<div class="propose-county-states" id="propose-county-states" role="group" aria-label="State filter for county search"></div>' +
                   '<div class="propose-county-list" id="propose-county-list"></div>' +
                   '<button type="button" class="btn-secondary" id="propose-county-clear">Clear county selection</button>' +
