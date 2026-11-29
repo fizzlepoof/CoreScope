@@ -106,6 +106,8 @@ async function run() {
         await runNoDuplicateFormTest(desktopPage);
         await runCountyPickerTests(desktopPage);
         await runCountyVsUploadTests(desktopPage);
+        await test('clearing counties uses the file currently in the chooser', () => runCountyUploadFallbackTest(desktopPage));
+        await test('a retired county fetch cannot clear the reopened picker', () => runCountyRemountTest(desktopPage));
 
         await browser.close();
       } finally {
@@ -245,6 +247,88 @@ async function runCountyVsUploadTests(page) {
   var status2 = await page.$eval('#propose-status', el => el.textContent);
   assert.ok(status2.includes('pasted GeoJSON') || status2.includes('county selection') || status2.includes('Candidate'),
     'status explains paste vs county interaction');
+}
+
+async function runCountyUploadFallbackTest(page) {
+  await page.goto(`http://localhost:${PORT}/#/tools`);
+  await page.goto(`http://localhost:${PORT}/#/tools/propose-hash-region`);
+  await page.fill('#propose-name', '#upload-fallback');
+  const shape = x => ({ type: 'Polygon', coordinates: [[[x, 35], [x + 0.1, 35], [x + 0.1, 35.1], [x, 35.1], [x, 35]]] });
+  const upload = (name, geometry) => page.locator('#propose-file').setInputFiles({
+    name, mimeType: 'application/geo+json', buffer: Buffer.from(JSON.stringify(geometry)),
+  });
+  const older = shape(-82), newer = shape(-80);
+  const status = page.locator('#propose-status');
+  await upload('older.geojson', older);
+  await status.filter({ hasText: /Candidate.*upload-fallback/ }).waitFor({ timeout: 5000 });
+  await page.click('#propose-county-mode');
+  await page.click('[data-county-state="TN"]');
+  await page.check('#propose-county-47057');
+  await upload('newer.geojson', newer);
+  await status.filter({ hasText: /county selection stays the active candidate/i }).waitFor({ timeout: 5000 });
+  await page.click('#propose-county-clear');
+  assert.ok(await page.locator('#propose-submit').isDisabled(), 'Clear requires a fresh review');
+  await page.click('#propose-review');
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/api/proposals/hash-regions'), { timeout: 5000 }),
+    page.click('#propose-submit', { timeout: 5000 }),
+  ]);
+  assert.deepStrictEqual(response.request().postDataJSON().geometry, newer, 'fallback submits the current file, not the previous upload');
+}
+
+async function runCountyRemountTest(page) {
+  await page.goto(`http://localhost:${PORT}/#/tools`);
+  await page.evaluate(() => {
+    const originalFetch = window.fetch;
+    let count = 0;
+    window.fetch = function (...args) {
+      if (args[0] !== '/geo/us-counties.geojson') return originalFetch.apply(this, args);
+      const number = ++count;
+      return originalFetch.apply(this, args).then(response => {
+        if (number === 1) setTimeout(() => { window.firstCountyRequestSettled = true; }, 0);
+        return response;
+      });
+    };
+  });
+  let releaseOld;
+  let oldStarted;
+  const held = new Promise(resolve => { releaseOld = resolve; });
+  const started = new Promise(resolve => { oldStarted = resolve; });
+  let requests = 0;
+  const route = async request => {
+    if (++requests === 1) {
+      oldStarted();
+      await held;
+      return request.fulfill({ status: 503, body: '{}' });
+    }
+    return request.continue();
+  };
+  await page.route('**/geo/us-counties.geojson', route);
+  try {
+    await page.evaluate(() => { location.hash = '#/tools/propose-hash-region'; });
+    await page.click('#propose-county-mode');
+    await Promise.race([started, page.waitForTimeout(5000).then(() => { throw Error('first county request did not start'); })]);
+    await page.evaluate(() => { location.hash = '#/tools'; });
+    await page.waitForSelector('.tools-card');
+    await page.evaluate(() => { location.hash = '#/tools/propose-hash-region'; });
+    await page.click('#propose-county-mode');
+    const state = page.locator('[data-county-state="TN"]');
+    await state.waitFor({ timeout: 5000 });
+    assert.strictEqual(requests, 2, 'new mount received its own dataset');
+    releaseOld();
+    await page.waitForFunction(() => window.firstCountyRequestSettled === true);
+    await page.click('#propose-county-mode');
+    await page.click('#propose-county-mode');
+    assert.ok(await state.isVisible(), 'late failure did not erase the newer mount state list');
+    await state.click();
+    await page.check('#propose-county-47057');
+    await page.fill('#propose-name', '#remounted-county');
+    await page.click('#propose-review');
+    assert.ok(await page.locator('#propose-submit').isEnabled(), 'county geometry remains reviewable');
+  } finally {
+    releaseOld();
+    await page.unroute('**/geo/us-counties.geojson', route);
+  }
 }
 
 async function runDesktopTests(page) {
