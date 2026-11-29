@@ -930,6 +930,8 @@
     (queue.proposals || []).forEach(function (proposal) {
       var card = document.createElement('article');
       card.className = 'proposal-thread-card' + (proposal.status === 'pending' ? '' : ' is-decided');
+      card.setAttribute('data-proposal-id', String(proposal.proposalId));
+      card.setAttribute('data-revision', String(proposal.revision));
       if (proposalReview && proposalReview.proposal.proposalId === proposal.proposalId) card.classList.add('is-selected');
       var head = document.createElement('div');
       head.className = 'proposal-thread-head';
@@ -960,6 +962,17 @@
   // Keep only bounded, revision-only acknowledgements; never retain masked note
   // text. These protect still-visible queue cards and delayed queue snapshots.
   var confirmedHeadRedactions = new Map();
+
+  function scrubVisibleProposalCard(proposalId, expectedRevision, confirmedRevision) {
+    if (!proposalQueueList) return;
+    Array.prototype.forEach.call(proposalQueueList.querySelectorAll('.proposal-thread-card'), function (card) {
+      if (card.getAttribute('data-proposal-id') !== String(proposalId) ||
+        Number(card.getAttribute('data-revision')) > Number(expectedRevision)) return;
+      var noteLine = card.querySelector('.proposal-thread-meta');
+      if (noteLine) noteLine.textContent = 'Note redacted.';
+      card.setAttribute('data-revision', String(confirmedRevision));
+    });
+  }
 
   function reconcileConfirmedHead(proposal) {
     var confirmedRevision = confirmedHeadRedactions.get(proposal.proposalId);
@@ -1275,9 +1288,15 @@
       if (action === 'redact' && result.proposalId === body.proposalId &&
         Number(result.revision) === body.expectedRevision + 1) {
         confirmedHeadRedactions.set(body.proposalId, Number(result.revision));
+        scrubVisibleProposalCard(body.proposalId, body.expectedRevision, result.revision);
         if (confirmedHeadRedactions.size > 200) {
           confirmedHeadRedactions.delete(confirmedHeadRedactions.keys().next().value);
         }
+      }
+      if (action === 'redact-event' && result.redacted && result.eventId === body.eventId &&
+        (redactedEvent.kind === 'submitted' || redactedEvent.kind === 'revision') &&
+        redactedEvent.revision === body.expectedRevision && !review.proposal.noteRedacted) {
+        scrubVisibleProposalCard(body.proposalId, body.expectedRevision, body.expectedRevision + 1);
       }
       if (ownsView()) {
         if (draft && draft.value === submittedDraft) draft.value = '';
