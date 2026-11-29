@@ -8850,6 +8850,31 @@
           "detail": "runs isolated Node/shell assertions without importing a browser runner or requiring a live server"
         }
       ]
+    },
+    {
+      "path": "tests/integration/test-manage-backup-admin-db.sh",
+      "suite": "integration",
+      "command": [
+        "bash",
+        "tests/integration/test-manage-backup-admin-db.sh"
+      ],
+      "requirements": {
+        "environment": [],
+        "flags": []
+      },
+      "status": "dormant",
+      "statusEvidence": [
+        {
+          "source": "inventory audit",
+          "detail": "not listed in package.json, test-all.sh, .github/workflows/deploy.yml, AGENTS.md, or README.md"
+        }
+      ],
+      "classificationEvidence": [
+        {
+          "source": "tests/integration/test-manage-backup-admin-db.sh",
+          "detail": "sources manage.sh and drives cmd_backup/cmd_restore against disposable data dirs with docker stubbed out"
+        }
+      ]
     }
   ]
 }

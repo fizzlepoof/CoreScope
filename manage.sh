@@ -1614,6 +1614,26 @@ cmd_backup() {
     warn "Database not found (container not running?)"
   fi
 
+  # Admin state (admin.db — accounts, approved hash regions, and the
+  # permanent proposal/event history added with public region proposals).
+  # Full backups that omitted this file silently dropped proposal history:
+  # the region JSON export only carries approved definitions. The sidecar
+  # files are copied best-effort when present (WAL mode can leave them
+  # between server runs; a stopped container leaves a consistent main DB).
+  ADMIN_DB="$PROD_DATA/admin.db"
+  if [ -f "$ADMIN_DB" ]; then
+    cp "$ADMIN_DB" "$BACKUP_DIR/admin.db"
+    for sidecar in "-wal" "-shm"; do
+      [ -f "${ADMIN_DB}${sidecar}" ] && cp "${ADMIN_DB}${sidecar}" "$BACKUP_DIR/" || true
+    done
+    log "Admin state admin.db ($(du -h "$BACKUP_DIR/admin.db" | cut -f1))"
+  elif container_running "corescope-prod"; then
+    docker cp corescope-prod:/app/data/admin.db "$BACKUP_DIR/admin.db" 2>/dev/null && \
+      log "Admin state admin.db (via docker cp)" || warn "admin.db not found in container — proposal history NOT backed up"
+  else
+    warn "Admin state admin.db not found — proposal history NOT backed up"
+  fi
+
   # Config (now lives in data dir)
   if [ -f "$PROD_DATA/config.json" ]; then
     cp "$PROD_DATA/config.json" "$BACKUP_DIR/config.json"
@@ -1669,11 +1689,13 @@ cmd_restore() {
   # Accept either a directory (full backup) or a single .db file
   if [ -d "$1" ]; then
     DB_FILE="$1/meshcore.db"
+    ADMIN_FILE="$1/admin.db"
     CONFIG_FILE="$1/config.json"
     CADDY_FILE="$1/Caddyfile"
     THEME_FILE="$1/theme.json"
   elif [ -f "$1" ]; then
     DB_FILE="$1"
+    ADMIN_FILE=""
     CONFIG_FILE=""
     CADDY_FILE=""
     THEME_FILE=""
@@ -1699,6 +1721,7 @@ cmd_restore() {
   echo ""
   info "Will restore from: $1"
   [ -f "$DB_FILE" ] && echo "   • Database"
+  [ -n "$ADMIN_FILE" ] && [ -f "$ADMIN_FILE" ] && echo "   • Admin state admin.db"
   [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ] && echo "   • config.json"
   [ -n "$CADDY_FILE" ] && [ -f "$CADDY_FILE" ] && echo "   • Caddyfile"
   [ -n "$THEME_FILE" ] && [ -f "$THEME_FILE" ] && echo "   • theme.json"
@@ -1720,6 +1743,23 @@ cmd_restore() {
   DEST_DB="$PROD_DATA/meshcore.db"
   cp "$DB_FILE" "$DEST_DB"
   log "Database restored"
+
+  # Restore admin state (accounts + approved definitions + proposal history).
+  # The server refuses to open a corrupt admin.db, so only stage sidecars
+  # alongside their main file; a stale sidecar without its partner can
+  # shadow valid data. Backups taken before admin.db existed simply skip
+  # this step, matching the pre-existing behaviour for those archives.
+  if [ -n "$ADMIN_FILE" ] && [ -f "$ADMIN_FILE" ]; then
+    DEST_ADMIN="$PROD_DATA/admin.db"
+    rm -f "${DEST_ADMIN}-wal" "${DEST_ADMIN}-shm"
+    cp "$ADMIN_FILE" "$DEST_ADMIN"
+    for sidecar in "-wal" "-shm"; do
+      [ -f "${ADMIN_FILE}${sidecar}" ] && cp "${ADMIN_FILE}${sidecar}" "$PROD_DATA/" || true
+    done
+    log "Admin state admin.db restored"
+  else
+    warn "Backup has no admin.db — admin accounts, approved regions and proposal history keep their current state"
+  fi
 
   # Restore config if present
   if [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ]; then
