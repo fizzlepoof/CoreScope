@@ -146,10 +146,18 @@ async function fixture(run) {
           approvedRegions.push({ name: proposal.proposalName, geometryJson: proposal.geometryJson });
           rows.push(event(proposal, nextId, '', JSON.parse(proposal.geometryJson), 'approve'));
         } else if (action === 'redact') {
+          const target = rows.find(row => ['submitted', 'revision'].includes(row.kind) && row.revision === proposal.revision);
+          if (target) { target.redacted = true; target.note = ''; }
           rows.push(event(proposal, nextId, body.reason, JSON.parse(proposal.geometryJson), 'redaction'));
           proposal.note = '';
           proposal.noteRedacted = true;
           proposal.revision++;
+          const responseGate = gates.get('redact:response');
+          if (responseGate) {
+            gates.delete('redact:response');
+            responseGate.notify();
+            await responseGate.wait;
+          }
         } else {
           assert.fail('unexpected fixture moderation action: ' + action);
         }
@@ -357,7 +365,7 @@ test('masking the live event refreshes the head even outside the queue filter', 
   const { page, a, events, writes } = h;
   Object.assign(events.get(11)[0], { kind: 'submitted', note: a.note });
   await review(page, '#fixture-a');
-  await rows(page).getByText(a.note).waitFor();
+  await rows(page).getByText('fixture candidate note').waitFor();
   await page.locator('#proposal-approve-btn').click();
   await page.locator('.proposal-thread-card').filter({ hasText: '#fixture-a' }).waitFor({ state: 'detached' });
   await rows(page).getByText(a.note).click();
@@ -406,7 +414,7 @@ test('a successful retired A redaction refreshes a reopened A review without cle
   const { page, a, events } = h;
   Object.assign(events.get(11)[0], { kind: 'submitted', note: a.note });
   await review(page, '#fixture-a');
-  await rows(page).getByText(a.note).waitFor();
+  await rows(page).getByText('fixture candidate note').waitFor();
   await rows(page).getByText(a.note).click();
   await page.locator('#proposal-redact-reason').fill('synthetic delayed mask');
   const post = h.gate('redact-event');
@@ -425,6 +433,30 @@ test('a successful retired A redaction refreshes a reopened A review without cle
   assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.');
   assert.equal(await page.locator('#proposal-comment-input').inputValue(), 'A reopened draft');
   assert.equal(await rows(page).count(), 2, 'the reopened history includes the redacted row and its new audit event');
+}));
+
+test('a delayed head-note redaction refreshes a reopened A review without clearing its draft', { timeout: 20000 }, () => fixture(async h => {
+  const { page, a, events } = h;
+  Object.assign(events.get(11)[0], { kind: 'submitted', note: a.note });
+  await review(page, '#fixture-a');
+  await rows(page).getByText('fixture candidate note').waitFor();
+  await page.locator('#proposal-redact-reason').fill('synthetic delayed head mask');
+  const response = h.gate('redact:response');
+  await page.locator('#proposal-redact-note-btn').click();
+  await response.entered;
+
+  await review(page, '#fixture-b');
+  await rows(page).getByText('B-only event').waitFor();
+  await review(page, '#fixture-a');
+  await rows(page).getByText('[redacted', { exact: false }).waitFor();
+  await page.locator('#proposal-comment-input').fill('A reopened draft');
+  response.release();
+
+  await rows(page).getByText('[redacted', { exact: false }).waitFor();
+  await text(page, '#proposal-selected-status', 'revision 2');
+  assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.');
+  assert.equal(await page.locator('#proposal-comment-input').inputValue(), 'A reopened draft');
+  assert.equal(await rows(page).count(), 2, 'reopened history includes the redacted row and audit event');
 }));
 
 test('a redaction supersedes an in-flight stale history snapshot', { timeout: 20000 }, () => fixture(async h => {
