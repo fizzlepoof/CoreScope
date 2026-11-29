@@ -70,4 +70,194 @@ assert.match(adminJS, /expectedRevision/, 'moderation writes carry the revision 
 assert.match(adminJS, /proposalDecisionText\(/, 'decisions confirm the settled thread state');
 assert.doesNotMatch(adminJS, /window\.location[\s\S]{0,40}proposal-queue/, 'the private queue never navigates away on reload failure');
 console.log('admin hash-region proposal queue, discussion, and history UI contracts hold');
-process.exit(0);
+
+// ── PRO-1427 findings 3 & 4: the registered admin correction/redaction
+// handlers must speak the server's real contract. These regressions execute
+// the production IIFE against a DOM/Leaflet stub and inspect the POST bodies
+// the real click handlers dispatch; they are behavioral, not source regexes.
+
+const CORRECTED_GEOMETRY = {
+  type: 'Polygon',
+  coordinates: [[[0, 0], [2, 0], [2, 2], [0, 2], [0, 0]]],
+};
+const STORED_GEOMETRY = JSON.parse(queue.proposals[0].geometryJson);
+
+function adminHarness() {
+  const vm = require('vm');
+  function element(seed) {
+    const handlers = {};
+    return Object.assign({
+      handlers, children: [], value: '', checked: false, disabled: false,
+      style: { setProperty() {}, removeProperty() {} },
+      classList: { toggle() {}, add() {}, remove() {} },
+      textContent: '',
+      setAttribute() {}, getAttribute() { return ''; },
+      querySelector() { return element(); }, querySelectorAll() { return []; },
+      addEventListener(type, callback) { handlers[type] = callback; },
+      fire(type, event = {}) { if (handlers[type]) handlers[type](event); },
+      appendChild(child) { this.children.push(child); },
+      removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
+      get firstChild() { return this.children[0]; },
+      get options() { return this.children; },
+    }, seed || {});
+  }
+  const elements = new Map();
+  const document = {
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, element());
+      return elements.get(id);
+    },
+    createElement: element, createTextNode: element, documentElement: element(),
+    cookie: 'corescope_admin_csrf=tok',
+    body: { classList: { add() {}, remove() {} }, appendChild() {} },
+  };
+  function layer() {
+    return { layers: [], addTo(target) { if (target && target.layers) target.layers.push(this); return this; },
+      clearLayers() { this.layers = []; }, getBounds() { return { isValid() { return true; } }; } };
+  }
+  const map = { handlers: {}, setView() { return this; }, on() {}, fitBounds() {},
+    getContainer() { return element(); }, getPane() { return null; } };
+  const L = { map() { return map; }, tileLayer: layer, layerGroup: layer, geoJSON: layer, polyline: layer };
+  const posts = [];
+  function respond(body) {
+    return { ok: true, status: 200, json() { return Promise.resolve(body); } };
+  }
+  const HISTORY_PAGE = { total: 1, events: [
+    { eventId: 1, proposalId: 4, revision: 1, kind: 'submitted', actorType: 'visitor', actorLabel: '',
+      note: 'visitor source note', redacted: false, snapshotName: '#new bay' },
+  ] };
+  function fetchImpl(url, opts) {
+    const path = String(url);
+    if (path === '/api/admin/me') return Promise.resolve(respond({ username: 'mod' }));
+    if (path === '/api/config/client') return Promise.resolve(respond({}));
+    if (path === '/api/admin/hash-regions') return Promise.resolve(respond({ hashRegionDefinitions: [] }));
+    if (path === '/geo/us-counties.geojson') return Promise.resolve(respond({ type: 'FeatureCollection', features: [] }));
+    if (path.startsWith('/api/admin/proposals/hash-regions')) {
+      if (!opts || opts.method !== 'POST') {
+        return Promise.resolve(respond(path.endsWith('/4') ? HISTORY_PAGE : queue));
+      }
+      posts.push({ path, body: JSON.parse(opts.body) });
+      return Promise.resolve(respond({ proposalId: 4, proposalName: '#new bay', parentName: '', revision: 2, status: 'pending' }));
+    }
+    throw new Error('unexpected fetch in admin harness: ' + path);
+  }
+  const consoleShim = { log() {}, warn() {}, error() {} };
+  const window = { addEventListener() {}, HashRegionAdminCore: core, location: {}, renderAccountMenu() {} };
+  vm.runInNewContext(adminJS, {
+    window, document, L, fetch: fetchImpl, console: consoleShim,
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    MutationObserver: class { observe() {} },
+    setTimeout, clearTimeout,
+    localStorage: { getItem() { return null; }, setItem() {} },
+  }, { filename: 'public/admin/hash-regions.js' });
+  function flush(rounds) {
+    let chain = Promise.resolve();
+    for (let i = 0; i < (rounds || 6); i++) chain = chain.then(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    return chain;
+  }
+  function control(id) { return document.getElementById(id); }
+  async function selectPendingThread() {
+    await flush(12); // startup: /api/admin/me, definitions, map config, counties, queue
+    assert.ok(control('proposal-queue-list').children.length, 'startup finished and the proposal queue rendered');
+    posts.length = 0;
+    const card = control('proposal-queue-list').children[0];
+    const reviewButton = card.children[0].children[1]; // Review button inside the thread head
+    assert.equal(reviewButton.textContent, 'Review', 'the rendered thread offers a Review control');
+    reviewButton.fire('click');
+    await flush(8); // history load settles; every event row is rendered
+    posts.length = 0;
+  }
+  return { window, control, posts, flush, selectPendingThread };
+}
+
+const adminFailures = [];
+async function adminRegression(name, test) {
+  try { await test(); console.log('PASS: ' + name); }
+  catch (error) { adminFailures.push(error); console.error('FAIL: ' + name + '\n' + (error && error.stack)); }
+}
+
+(async () => {
+  await adminRegression('Save correction posts the server schema: name, note and a corrected geometry', async () => {
+    const h = adminHarness();
+    await h.selectPendingThread();
+    h.control('proposal-revise-name').value = 'renamed bay';
+    h.control('proposal-revise-note').value = 'corrected note';
+    const geometryControl = h.control('proposal-revise-geometry');
+    assert.ok(geometryControl, 'the review form exposes a proposal geometry correction control');
+    geometryControl.value = JSON.stringify(CORRECTED_GEOMETRY);
+    h.control('proposal-revise-btn').fire('click');
+    await h.flush();
+    const revise = h.posts.filter((p) => p.path.endsWith('/revise'))[0];
+    assert.ok(revise, 'Save correction dispatches one POST to the registered revise route');
+    assert.equal(revise.path, '/api/admin/proposals/hash-regions/revise', 'correction posts to the registered moderation path');
+    const sent = revise.body;
+    assert.ok(Object.prototype.hasOwnProperty.call(sent, 'name'),
+      'the correction body carries the server-requested "name" field, not a private "proposalName" alias');
+    assert.equal(sent.name, '#renamed bay', 'the corrected name keeps the canonical # normalization the server expects');
+    assert.equal(sent.note, 'corrected note', 'the corrected note is sent verbatim');
+    assert.deepEqual(sent.geometry, CORRECTED_GEOMETRY,
+      'the posted geometry is the admin-corrected boundary, never a stale resubmission of the stored one');
+    assert.ok(!Object.prototype.hasOwnProperty.call(sent, 'proposalName'),
+      'the mismatched proposalName key no longer reaches the server contract');
+  });
+
+  await adminRegression('an untouched geometry field still posts the stored candidate boundary', async () => {
+    const h = adminHarness();
+    await h.selectPendingThread();
+    assert.equal(h.control('proposal-revise-geometry').value, queue.proposals[0].geometryJson,
+      'selecting a thread pre-fills the geometry control with the stored candidate');
+    h.control('proposal-revise-name').value = '#new bay';
+    h.control('proposal-revise-btn').fire('click');
+    await h.flush();
+    const revise = h.posts.filter((p) => p.path.endsWith('/revise'))[0];
+    assert.ok(revise, 'Save correction dispatched a revise POST');
+    assert.deepEqual(revise.body.geometry, STORED_GEOMETRY, 'an unedited geometry field submits the stored candidate unchanged');
+  });
+
+  await adminRegression('head-note redaction sends the required reason to the registered route', async () => {
+    const h = adminHarness();
+    await h.selectPendingThread();
+    h.control('proposal-redact-note-btn').fire('click');
+    await h.flush();
+    assert.equal(h.posts.filter((p) => p.path.endsWith('/redact')).length, 0,
+      'a redaction without a reason is refused client-side before any POST: the server requires an administrator-written reason');
+    const reasonControl = h.control('proposal-redact-reason');
+    assert.ok(reasonControl, 'the redaction section exposes a reason field');
+    reasonControl.value = 'visitor email in note';
+    h.control('proposal-redact-note-btn').fire('click');
+    await h.flush();
+    const redact = h.posts.filter((p) => p.path.endsWith('/redact'))[0];
+    assert.ok(redact, 'the reasoned redaction dispatches one POST to the registered redact route');
+    assert.equal(redact.path, '/api/admin/proposals/hash-regions/redact', 'head redaction posts to the registered path');
+    assert.equal(redact.body.reason, 'visitor email in note', 'the required redaction reason travels in the body');
+  });
+
+  await adminRegression('event redaction targets the registered /redact-event route with a reason', async () => {
+    const h = adminHarness();
+    await h.selectPendingThread();
+    const historyList = h.control('proposal-history-list');
+    assert.ok(historyList.children.length, 'thread history rendered rows for the selected proposal');
+    historyList.children[0].fire('click'); // select the submitted event row
+    h.control('proposal-event-redact-btn').fire('click');
+    await h.flush();
+    const eventRedacts = h.posts.filter((p) => p.path.includes('redact'));
+    assert.equal(eventRedacts.length, 0,
+      'an event redaction without a reason is refused client-side: the server requires an administrator-written reason');
+    h.control('proposal-redact-reason').value = 'mask visitor contact';
+    h.control('proposal-event-redact-btn').fire('click');
+    await h.flush();
+    const target = h.posts.filter((p) => p.path.includes('redact'))[0];
+    assert.ok(target, 'the reasoned event redaction dispatches a POST');
+    assert.equal(target.path, '/api/admin/proposals/hash-regions/redact-event',
+      'event redaction calls the registered /redact-event route, not an unregistered /event-redact path');
+    assert.equal(target.body.proposalId, 4, 'the event redaction names the selected thread');
+    assert.ok(Number(target.body.eventId) > 0, 'the event redaction names the selected history row');
+    assert.equal(target.body.reason, 'mask visitor contact', 'the required event-redaction reason travels in the body');
+  });
+
+  if (adminFailures.length) {
+    console.error(adminFailures.length + ' admin proposal correction/redaction regressions failed');
+    process.exit(1);
+  }
+  console.log('admin proposal correction and redaction controls speak the real server contract');
+})();
