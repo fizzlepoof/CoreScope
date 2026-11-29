@@ -397,6 +397,26 @@ func (s *Server) RegisterRoutes(r *mux.Router) {
 	// privileges; recorded threads live in the pending proposal queue only.
 	r.HandleFunc("/api/proposals/hash-regions", s.handlePublicProposalSubmission).Methods("POST")
 
+	// Authenticated proposal moderation (PRO-1427 slice 3): the review queue,
+	// one thread's permanent history and every decision live behind requireAdmin,
+	// and every state-changing route behind requireCSRF too — a visitor holding
+	// a pending thread can neither read nor mutate this record, and a bare
+	// session cookie cannot write one. The Store primitives in admin.db are the
+	// whole decision (approve-once in ONE transaction, reject with the required
+	// administrator-written reason, reopen at the SAME revision, corrections as
+	// new versions, comments pinned to the candidate revision they discuss, and
+	// the two narrow redaction tombstones); this layer only maps those refusals
+	// onto HTTP. Nothing here touches the read-only packet DB.
+	r.Handle("/api/admin/proposals/hash-regions", s.requireAdmin(http.HandlerFunc(s.handleAdminProposalQueue))).Methods("GET")
+	r.Handle("/api/admin/proposals/hash-regions/{id}", s.requireAdmin(http.HandlerFunc(s.handleAdminProposalHistory))).Methods("GET")
+	r.Handle("/api/admin/proposals/hash-regions/approve", s.requireAdmin(s.requireCSRF(http.HandlerFunc(s.handleAdminProposalApprove)))).Methods("POST")
+	r.Handle("/api/admin/proposals/hash-regions/reject", s.requireAdmin(s.requireCSRF(http.HandlerFunc(s.handleAdminProposalReject)))).Methods("POST")
+	r.Handle("/api/admin/proposals/hash-regions/reopen", s.requireAdmin(s.requireCSRF(http.HandlerFunc(s.handleAdminProposalReopen)))).Methods("POST")
+	r.Handle("/api/admin/proposals/hash-regions/revise", s.requireAdmin(s.requireCSRF(http.HandlerFunc(s.handleAdminProposalRevise)))).Methods("POST")
+	r.Handle("/api/admin/proposals/hash-regions/comment", s.requireAdmin(s.requireCSRF(http.HandlerFunc(s.handleAdminProposalComment)))).Methods("POST")
+	r.Handle("/api/admin/proposals/hash-regions/redact", s.requireAdmin(s.requireCSRF(http.HandlerFunc(s.handleAdminProposalRedact)))).Methods("POST")
+	r.Handle("/api/admin/proposals/hash-regions/redact-event", s.requireAdmin(s.requireCSRF(http.HandlerFunc(s.handleAdminProposalEventRedact)))).Methods("POST")
+
 	// Packet endpoints
 	r.HandleFunc("/api/packets/observations", s.handleBatchObservations).Methods("POST")
 	r.HandleFunc("/api/packets/timestamps", s.handlePacketTimestamps).Methods("GET")
