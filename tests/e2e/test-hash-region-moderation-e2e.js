@@ -83,6 +83,8 @@ async function fixture(run) {
         const action = name.slice(api.length + 1);
         const offset = Number(url.searchParams.get('offset') || 0);
         const key = request.method === 'GET' ? `${action}:${offset}` : action;
+        const historySnapshot = request.method === 'GET' && /^\d+$/.test(action)
+          ? events.get(Number(action)).map(row => ({ ...row })) : null;
         const gate = gates.get(key);
         if (gate) {
           gates.delete(key);
@@ -96,7 +98,7 @@ async function fixture(run) {
         }
         if (request.method === 'GET') {
           const proposalId = Number(action);
-          const rows = events.get(proposalId);
+          const rows = historySnapshot || events.get(proposalId);
           const limit = Number(url.searchParams.get('limit') || 100);
           gets.push({ proposalId, offset, limit });
           return send({ proposalId, offset, limit, total: rows.length, hasMore: offset + limit < rows.length,
@@ -122,11 +124,17 @@ async function fixture(run) {
           target.note = '';
           rows.push({ ...event(proposal, nextId, body.reason, null, 'redaction'), revision: target.revision,
             redactionTargetId: target.eventId });
+          const responseGate = gates.get('redact-event:response');
+          if (responseGate) {
+            gates.delete('redact-event:response');
+            responseGate.notify();
+            await responseGate.wait;
+          }
           return send({ eventId: target.eventId, redacted: true, confirmation: 'Recorded row masked.' });
         }
         if (action === 'revise') {
           Object.assign(proposal, { proposalName: body.name, parentName: body.parentName, note: body.note,
-            geometryJson: JSON.stringify(body.geometry), revision: proposal.revision + 1 });
+            noteRedacted: false, geometryJson: JSON.stringify(body.geometry), revision: proposal.revision + 1 });
           rows.push(event(proposal, nextId, body.note, body.geometry, 'revision'));
         } else if (action === 'comment') {
           rows.push(event(proposal, nextId, body.comment, JSON.parse(proposal.geometryJson)));
@@ -387,4 +395,68 @@ test('a successful retired A redaction refreshes a reopened A review without cle
   assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.');
   assert.equal(await page.locator('#proposal-comment-input').inputValue(), 'A reopened draft');
   assert.equal(await rows(page).count(), 2, 'the reopened history includes the redacted row and its new audit event');
+}));
+
+test('a redaction supersedes an in-flight stale history snapshot', { timeout: 20000 }, () => fixture(async h => {
+  const { page, a, events } = h;
+  Object.assign(events.get(11)[0], { kind: 'submitted', note: a.note });
+  await review(page, '#fixture-a');
+  await rows(page).getByText(a.note).waitFor();
+  await rows(page).getByText(a.note).click();
+  await page.locator('#proposal-redact-reason').fill('synthetic delayed mask');
+  const post = h.gate('redact-event');
+  await page.locator('#proposal-event-redact-btn').click();
+  await post.entered;
+
+  await review(page, '#fixture-b');
+  const staleRead = h.gate('11:0');
+  await review(page, '#fixture-a');
+  await staleRead.entered; // fixture captured the unmasked response before waiting
+  const queueRefresh = page.waitForResponse(response => new URL(response.url()).pathname === api);
+  post.release();
+  await queueRefresh;
+  await staleRead.release();
+
+  await rows(page).getByText('[redacted', { exact: false }).waitFor();
+  assert.equal(await rows(page).getByText(a.note).count(), 0, 'the superseded pre-redaction snapshot cannot restore masked text');
+}));
+
+test('an older redaction completion preserves a newer corrected head and current status/draft', { timeout: 20000 }, () => fixture(async h => {
+  const { page, a, events } = h;
+  Object.assign(events.get(11)[0], { kind: 'submitted', note: a.note });
+  await review(page, '#fixture-a');
+  await rows(page).getByText(a.note).waitFor();
+  await rows(page).getByText(a.note).click();
+  await page.locator('#proposal-redact-reason').fill('synthetic delayed mask');
+  const response = h.gate('redact-event:response');
+  await page.locator('#proposal-event-redact-btn').click();
+  await response.entered; // redaction committed at r2; its response is still held
+
+  let queueRead = page.waitForResponse(result => new URL(result.url()).pathname === api);
+  await page.locator('#proposal-queue-filter').selectOption('all');
+  await queueRead;
+  queueRead = page.waitForResponse(result => new URL(result.url()).pathname === api);
+  await page.locator('#proposal-queue-filter').selectOption('pending');
+  await queueRead;
+  await review(page, '#fixture-b');
+  await review(page, '#fixture-a');
+  await text(page, '#proposal-selected-status', 'revision 2');
+  await rows(page).getByText('[redacted', { exact: false }).waitFor();
+  await page.locator('#proposal-revise-note').fill('newer correction note');
+  await page.locator('#proposal-revise-btn').click();
+  await text(page, '#proposal-selected-status', 'revision 3');
+  assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'newer correction note');
+  await page.locator('#proposal-comment-input').fill('newer unsaved draft');
+  const currentStatus = await page.locator('#proposal-decision-status').textContent();
+  const historyReads = await page.evaluate(url =>
+    window.fixture.decoded.filter(entry => entry.split('?')[0] === url).length, api + '/11');
+
+  response.release();
+  await page.waitForFunction(({ url, count }) =>
+    window.fixture.decoded.filter(entry => entry.split('?')[0] === url).length > count,
+  { url: api + '/11', count: historyReads }, { timeout: 2500 });
+  assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'newer correction note');
+  assert.equal(await page.locator('#proposal-selected-status').textContent().includes('revision 3'), true);
+  assert.equal(await page.locator('#proposal-comment-input').inputValue(), 'newer unsaved draft');
+  assert.equal(await page.locator('#proposal-decision-status').textContent(), currentStatus);
 }));
