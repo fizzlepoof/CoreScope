@@ -125,6 +125,14 @@
     <section class="admin-section proposal-review" id="proposal-review-section" aria-labelledby="proposal-review-heading">
       <h2 id="proposal-review-heading">Public region proposals</h2>
       <p id="proposal-queue-status" class="admin-note" role="status" aria-live="polite">Loading proposal queue…</p>
+      <label for="proposal-queue-filter">Show threads</label>
+      <select id="proposal-queue-filter">
+        <option value="pending" selected>Pending</option>
+        <option value="approved">Approved</option>
+        <option value="rejected">Rejected</option>
+        <option value="all">All threads</option>
+      </select>
+      <button type="button" class="btn-secondary" id="proposal-queue-more-btn" hidden>Load more threads</button>
       <div id="proposal-queue-list" class="proposal-queue-list" aria-live="polite"></div>
 
       <div class="proposal-moderation-grid">
@@ -170,6 +178,7 @@
           </form>
           <h3>Thread history</h3>
           <p id="proposal-history-status" class="admin-note" role="status" aria-live="polite">No thread selected.</p>
+          <button type="button" class="btn-secondary" id="proposal-history-more-btn" hidden>Load earlier events</button>
           <ul id="proposal-history-list" class="proposal-history-list"></ul>
         </div>
       </div>

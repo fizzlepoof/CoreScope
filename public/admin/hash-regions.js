@@ -202,6 +202,51 @@
     return '/api/admin/proposals/hash-regions/' + id;
   }
 
+  // PRO-1427 finding 6: the queue window must stay reachable for decided
+  // threads. Only whitelisted statuses become query params — an unknown or
+  // missing filter keeps the default pending window, and nothing user-typed
+  // reaches the URL unescaped.
+  function proposalQueuePath(status, offset) {
+    var allowed = ['pending', 'approved', 'rejected', 'all'];
+    var value = String(status || '');
+    if (allowed.indexOf(value) === -1) value = 'pending';
+    var path = '/api/admin/proposals/hash-regions?status=' + encodeURIComponent(value);
+    var windowOffset = Number(offset || 0);
+    if (windowOffset > 0) path += '&offset=' + windowOffset;
+    return path;
+  }
+
+  // History is paginated: a page that stops short of total must be followed
+  // by the next window, never silently dropped.
+  function proposalHistoryHasMore(page) {
+    page = page || {};
+    return !!page.hasMore;
+  }
+
+  function proposalQueueHasMore(queue) {
+    queue = queue || {};
+    if (typeof queue.hasMore === 'boolean') return queue.hasMore;
+    var shown = Number(queue.offset || 0) + (queue.proposals ? queue.proposals.length : 0);
+    return shown < Number(queue.total || 0);
+  }
+
+  function proposalHistoryNextPath(proposalId, page) {
+    page = page || {};
+    var taken = Number(page.offset || 0) + (page.events ? page.events.length : 0);
+    return proposalHistoryPath(proposalId) + '?limit=' + Number(page.limit || 100) + '&offset=' + taken;
+  }
+
+  function proposalHistoryContinuationLabel(page) {
+    page = page || {};
+    var shown = Number(page.offset || 0) + (page.events ? page.events.length : 0);
+    return 'Load earlier events (' + shown + ' of ' + Number(page.total || 0) + ' shown)';
+  }
+
+  function proposalQueueFilterLabel(status) {
+    var labels = { pending: 'Pending', approved: 'Approved', rejected: 'Rejected', all: 'All threads' };
+    return labels[String(status || '')] || 'Pending';
+  }
+
   function proposalActionPath(action) {
     var name = String(action || '');
     if (PROPOSAL_ACTIONS.indexOf(name) === -1) throw new Error('unknown moderation action: ' + name);
@@ -236,6 +281,12 @@
     proposalEventTombstone: proposalEventTombstone,
     proposalEventView: proposalEventView,
     proposalHistoryPath: proposalHistoryPath,
+    proposalQueuePath: proposalQueuePath,
+    proposalQueueHasMore: proposalQueueHasMore,
+    proposalHistoryHasMore: proposalHistoryHasMore,
+    proposalHistoryNextPath: proposalHistoryNextPath,
+    proposalHistoryContinuationLabel: proposalHistoryContinuationLabel,
+    proposalQueueFilterLabel: proposalQueueFilterLabel,
     proposalActionPath: proposalActionPath,
     proposalDecisionText: proposalDecisionText,
   };
@@ -288,6 +339,8 @@
   var backupValidationGeneration = 0;
   var proposalQueueStatus = document.getElementById('proposal-queue-status');
   var proposalQueueList = document.getElementById('proposal-queue-list');
+  var proposalQueueFilter = document.getElementById('proposal-queue-filter');
+  var proposalQueueMoreBtn = document.getElementById('proposal-queue-more-btn');
   var proposalSelectedStatus = document.getElementById('proposal-selected-status');
   var proposalApproveBtn = document.getElementById('proposal-approve-btn');
   var proposalRejectBtn = document.getElementById('proposal-reject-btn');
@@ -307,6 +360,7 @@
   var proposalCommentInput = document.getElementById('proposal-comment-input');
   var proposalHistoryStatus = document.getElementById('proposal-history-status');
   var proposalHistoryList = document.getElementById('proposal-history-list');
+  var proposalHistoryMoreBtn = document.getElementById('proposal-history-more-btn');
   var selectedProposal = null;
   var expectedRevision = 0;
   var selectedEvent = null;
@@ -907,11 +961,20 @@
     });
   }
 
+  var proposalQueueWindow = { status: 'pending', offset: 0, shown: 0, total: 0 };
+
   function loadProposalQueue() {
-    return fetchJSON('/api/admin/proposals/hash-regions').then(function (queue) {
+    var status = proposalQueueFilter && proposalQueueFilter.value ? proposalQueueFilter.value : 'pending';
+    return fetchJSON(core.proposalQueuePath(status)).then(function (queue) {
+      proposalQueueWindow.status = status;
+      proposalQueueWindow.shown = (queue.proposals || []).length;
+      proposalQueueWindow.total = Number(queue.total || 0);
       proposalQueueStatus.textContent = core.proposalQueueSummary(queue);
       approvedBoundaries = queue.approved || [];
       renderProposalRows(queue);
+      if (proposalQueueMoreBtn) {
+        proposalQueueMoreBtn.hidden = !core.proposalQueueHasMore(queue);
+      }
       refreshParentOptions();
     }).catch(function (error) {
       if (error.message === 'not logged in') throw error;
@@ -968,12 +1031,42 @@
     });
   }
 
+  var proposalHistoryWindow = { proposalId: null, events: [], offset: 0, limit: 100, total: 0 };
+
+  function renderProposalHistoryWindow(page) {
+    proposalHistoryWindow.events = proposalHistoryWindow.events.concat(page.events || []);
+    proposalHistoryWindow.offset = Number(page.offset || 0) + (page.events || []).length;
+    proposalHistoryWindow.limit = Number(page.limit || proposalHistoryWindow.limit);
+    proposalHistoryWindow.total = Number(page.total || 0);
+    renderProposalHistory(proposalHistoryWindow.events);
+    proposalHistoryStatus.textContent = 'Thread history: ' + proposalHistoryWindow.total +
+      ' permanent events, ' + proposalHistoryWindow.events.length + ' shown.';
+    if (proposalHistoryMoreBtn) {
+      var more = core.proposalHistoryHasMore(page);
+      proposalHistoryMoreBtn.hidden = !more;
+      if (more) proposalHistoryMoreBtn.textContent = core.proposalHistoryContinuationLabel(page);
+    }
+  }
+
   function loadProposalHistory(proposalId) {
+    proposalHistoryWindow = { proposalId: proposalId, events: [], offset: 0, limit: 100, total: 0 };
+    if (proposalHistoryMoreBtn) proposalHistoryMoreBtn.hidden = true;
     return fetchJSON(core.proposalHistoryPath(proposalId)).then(function (page) {
-      proposalHistoryStatus.textContent = 'Thread history: ' + Number(page.total || 0) + ' permanent events.';
-      renderProposalHistory(page.events || []);
+      renderProposalHistoryWindow(page);
     }).catch(function (error) {
       proposalHistoryStatus.textContent = 'History unavailable: ' + (error.message || String(error));
+    });
+  }
+
+  function loadMoreProposalHistory() {
+    if (proposalHistoryWindow.proposalId == null) return Promise.resolve();
+    return fetchJSON(core.proposalHistoryNextPath(
+      proposalHistoryWindow.proposalId,
+      { offset: proposalHistoryWindow.offset, limit: proposalHistoryWindow.limit, total: proposalHistoryWindow.total, events: [] }
+    )).then(function (page) {
+      renderProposalHistoryWindow(page);
+    }).catch(function (error) {
+      proposalHistoryStatus.textContent = 'History continuation failed: ' + (error.message || String(error));
     });
   }
 
@@ -1279,6 +1372,45 @@
   });
 
   proposalApproveBtn.addEventListener('click', function () { postModerationAction('approve', {}); });
+  // PRO-1427 finding 6: decided threads stay reachable. The filter switches
+  // the bounded queue window between pending and decided classes; the more
+  // button pages through whatever window the filter answers with.
+  if (proposalQueueFilter) {
+    proposalQueueFilter.addEventListener('change', function () { loadProposalQueue(); });
+  }
+  if (proposalQueueMoreBtn) {
+    proposalQueueMoreBtn.addEventListener('click', function () {
+      var nextOffset = proposalQueueWindow.shown;
+      fetchJSON(core.proposalQueuePath(proposalQueueWindow.status, nextOffset)).then(function (next) {
+        (next.proposals || []).forEach(function (thread) {
+          var card = document.createElement('article');
+          card.className = 'proposal-thread-card' + (thread.status === 'pending' ? '' : ' is-decided');
+          var head = document.createElement('div');
+          head.className = 'proposal-thread-head';
+          var title = document.createElement('strong');
+          title.textContent = thread.proposalName + (thread.parentName ? ' → ' + thread.parentName : '');
+          head.appendChild(title);
+          var select = document.createElement('button');
+          select.type = 'button';
+          select.className = 'btn-secondary';
+          select.textContent = 'Review';
+          select.addEventListener('click', function () { selectProposalThread(thread); });
+          head.appendChild(select);
+          card.appendChild(head);
+          proposalQueueList.appendChild(card);
+        });
+        proposalQueueWindow.shown += (next.proposals || []).length;
+        proposalQueueWindow.total = Number(next.total || 0);
+        proposalQueueMoreBtn.hidden = !core.proposalQueueHasMore(next);
+      }).catch(function (error) {
+        if (error.message === 'not logged in') throw error;
+        proposalQueueStatus.textContent = 'Proposal queue continuation failed: ' + (error.message || String(error));
+      });
+    });
+  }
+  if (proposalHistoryMoreBtn) {
+    proposalHistoryMoreBtn.addEventListener('click', function () { loadMoreProposalHistory(); });
+  }
   proposalReopenBtn.addEventListener('click', function () { postModerationAction('reopen', {}); });
   proposalRejectBtn.addEventListener('click', function () {
     var reason = String(proposalRejectReason.value || '').trim();

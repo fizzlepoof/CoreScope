@@ -1286,6 +1286,17 @@ func (s *Store) GetHashRegionProposal(proposalID int64) (HashRegionProposal, err
 // limit is clamped to proposalMaxQueuePage so a queue page cannot be asked to
 // render an unbounded number of candidates.
 func (s *Store) ListPendingHashRegionProposals(limit, offset int64) ([]HashRegionProposal, error) {
+	return s.ListHashRegionProposals("pending", limit, offset)
+}
+
+// ListHashRegionProposals pages proposal threads oldest-first under a status
+// filter: "pending" is the review queue, "approved"/"rejected" are the decided
+// threads an admin must still be able to find, inspect and reopen after a
+// reload (finding 6), and "" or "all" returns every thread. The window stays
+// bounded by proposalMaxQueuePage whatever the filter, so no filter turns the
+// queue into an unbounded render. An unknown status is refused rather than
+// silently answered with an empty page that looks like an empty queue.
+func (s *Store) ListHashRegionProposals(status string, limit, offset int64) ([]HashRegionProposal, error) {
 	window := limit
 	if window > proposalMaxQueuePage {
 		window = proposalMaxQueuePage
@@ -1293,8 +1304,25 @@ func (s *Store) ListPendingHashRegionProposals(limit, offset int64) ([]HashRegio
 	if window < 0 {
 		window = 0
 	}
-	queueSQL := "SELECT " + proposalHeadColumns + " FROM hash_region_proposals WHERE status = 'pending' ORDER BY id ASC LIMIT ? OFFSET ?"
-	rows, queryErr := s.db.Query(queueSQL, window, offset)
+	var queueSQL string
+	args := []interface{}{}
+	switch status {
+	case "pending":
+		queueSQL = "SELECT " + proposalHeadColumns + " FROM hash_region_proposals WHERE status = ? ORDER BY id ASC LIMIT ? OFFSET ?"
+		args = append(args, proposalStatusPending)
+	case "approved":
+		queueSQL = "SELECT " + proposalHeadColumns + " FROM hash_region_proposals WHERE status = ? ORDER BY id ASC LIMIT ? OFFSET ?"
+		args = append(args, proposalStatusApproved)
+	case "rejected":
+		queueSQL = "SELECT " + proposalHeadColumns + " FROM hash_region_proposals WHERE status = ? ORDER BY id ASC LIMIT ? OFFSET ?"
+		args = append(args, proposalStatusRejected)
+	case "", "all":
+		queueSQL = "SELECT " + proposalHeadColumns + " FROM hash_region_proposals ORDER BY id ASC LIMIT ? OFFSET ?"
+	default:
+		return nil, fmt.Errorf("unknown proposal thread filter %q", status)
+	}
+	args = append(args, window, offset)
+	rows, queryErr := s.db.Query(queueSQL, args...)
 	if queryErr != nil {
 		return nil, fmt.Errorf("query pending proposals: %w", queryErr)
 	}
@@ -1342,6 +1370,25 @@ func (s *Store) CountPendingHashRegionProposals() (int64, error) {
 // It is the durability signal for backup/restore coverage: proposal threads
 // live in their own tables, so replacing the whole set of APPROVED definitions
 // can never drop them, and a restored admin.db keeps the review history.
+// CountHashRegionProposalsFiltered counts threads under the same status
+// filter ListHashRegionProposals answers with, so a paginated decided-thread
+// window can report a total that matches ITS filter instead of the whole
+// table. "" or "all" counts every thread, matching CountHashRegionProposals.
+func (s *Store) CountHashRegionProposalsFiltered(status string) (int64, error) {
+	switch status {
+	case "", "all":
+		return s.CountHashRegionProposals()
+	case "pending", "approved", "rejected":
+		var count int64
+		if err := s.db.QueryRow("SELECT COUNT(id) FROM hash_region_proposals WHERE status = ?", status).Scan(&count); err != nil {
+			return 0, fmt.Errorf("count filtered proposal threads: %w", err)
+		}
+		return count, nil
+	default:
+		return 0, fmt.Errorf("unknown proposal thread filter %q", status)
+	}
+}
+
 func (s *Store) CountHashRegionProposals() (int64, error) {
 	var count int64
 	if err := s.db.QueryRow("SELECT COUNT(id) FROM hash_region_proposals").Scan(&count); err != nil {

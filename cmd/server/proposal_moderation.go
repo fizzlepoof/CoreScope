@@ -71,8 +71,10 @@ type moderationRequest struct {
 type adminProposalQueuePage struct {
 	PendingCount int64                       `json:"pendingCount"`
 	Total        int64                       `json:"total"`
+	Status       string                      `json:"status"`
 	Offset       int64                       `json:"offset"`
 	Limit        int64                       `json:"limit"`
+	HasMore      bool                        `json:"hasMore"`
 	Proposals    []adminProposalThreadView   `json:"proposals"`
 	Approved     []adminProposalBoundaryView `json:"approved"`
 }
@@ -107,6 +109,7 @@ type adminProposalHistoryPage struct {
 	Total      int64                    `json:"total"`
 	Offset     int64                    `json:"offset"`
 	Limit      int64                    `json:"limit"`
+	HasMore    bool                     `json:"hasMore"`
 	Events     []adminProposalEventView `json:"events"`
 }
 
@@ -323,7 +326,21 @@ func (s *Server) handleAdminProposalQueue(w http.ResponseWriter, r *http.Request
 	if offset < 0 {
 		offset = 0
 	}
-	queued, queueErr := s.admin.ListPendingHashRegionProposals(limit, offset)
+	// status= keeps the default review window pending-only while giving the
+	// admin area a bounded way back to decided threads (finding 6): "all"
+	// returns every thread, "approved"/"rejected" one decided class each. A
+	// present-but-blank status= is treated like the default, not like "all".
+	filter := strings.TrimSpace(r.URL.Query().Get("status"))
+	if filter == "" {
+		filter = "pending"
+	}
+	switch filter {
+	case "pending", "approved", "rejected", "all":
+	default:
+		writeError(w, http.StatusBadRequest, "proposal thread filter must be pending, approved, rejected or all")
+		return
+	}
+	queued, queueErr := s.admin.ListHashRegionProposals(filter, limit, offset)
 	if queueErr != nil {
 		proposalStoreFailure(w, queueErr)
 		return
@@ -333,7 +350,7 @@ func (s *Server) handleAdminProposalQueue(w http.ResponseWriter, r *http.Request
 		proposalStoreFailure(w, countErr)
 		return
 	}
-	total, totalErr := s.admin.CountHashRegionProposals()
+	total, totalErr := s.admin.CountHashRegionProposalsFiltered(filter)
 	if totalErr != nil {
 		proposalStoreFailure(w, totalErr)
 		return
@@ -354,8 +371,10 @@ func (s *Server) handleAdminProposalQueue(w http.ResponseWriter, r *http.Request
 	writeJSON(w, adminProposalQueuePage{
 		PendingCount: pendingCount,
 		Total:        total,
+		Status:       filter,
 		Offset:       offset,
 		Limit:        limit,
+		HasMore:      offset+int64(len(threads)) < total,
 		Proposals:    threads,
 		Approved:     approved,
 	})
@@ -407,6 +426,7 @@ func (s *Server) handleAdminProposalHistory(w http.ResponseWriter, r *http.Reque
 		Total:      total,
 		Offset:     offset,
 		Limit:      limit,
+		HasMore:    offset+int64(len(rows)) < total,
 		Events:     rows,
 	})
 }

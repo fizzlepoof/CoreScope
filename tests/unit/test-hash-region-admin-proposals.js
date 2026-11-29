@@ -44,6 +44,11 @@ assert.equal(core.proposalEventTombstone(history[3]), '[redacted — reason reta
 assert.equal(core.proposalEventTombstone(history[2]), 'duplicate of existing bay', 'admin rejection reason stays readable in permanent history');
 assert.deepEqual(core.proposalEventView(history[1]), ['approve', 'mod', ''], 'admin decisions stay attributed to the acting administrator');
 assert.equal(core.proposalHistoryPath(4), '/api/admin/proposals/hash-regions/4', 'history path keeps the numeric thread id in the URL tail');
+// PRO-1427 finding 6: the queue window is status-filtered and paginated, so
+// its path comes from a validating helper. The helper must still resolve to
+// the authenticated admin endpoint — same base path, whitelisted status only.
+assert.equal(core.proposalQueuePath('all', 0), '/api/admin/proposals/hash-regions?status=all', 'queue path targets the authenticated admin endpoint with the requested status');
+assert.equal(core.proposalQueuePath('', 50), '/api/admin/proposals/hash-regions?status=pending&offset=50', 'an unknown or missing status keeps the default pending window and carries the offset');
 assert.throws(() => core.proposalHistoryPath('4; inject'), /numeric/, 'non-numeric thread ids cannot smuggle a history path');
 assert.throws(() => core.proposalActionPath('delete'), /unknown moderation action/, 'unknown moderation actions are refused');
 assert.equal(core.proposalActionPath('reject'), '/api/admin/proposals/hash-regions/reject', 'reject posts to the moderation endpoint');
@@ -59,7 +64,7 @@ assert.match(adminHTML, /id="proposal-reject-reason"/, 'rejection exposes a requ
 assert.match(adminHTML, /id="proposal-comment-form"/, 'discussion comments live in an explicit form');
 assert.match(adminHTML, /id="proposal-redact-note-btn"/, 'head-note redaction is an explicit control');
 assert.match(adminHTML, /id="proposal-event-redact-btn"/, 'history redaction is a separate control');
-assert.match(adminJS, /fetchJSON\('\/api\/admin\/proposals\/hash-regions'/, 'queue loads through the authenticated CSRF-aware fetch only');
+assert.match(adminJS, /fetchJSON\(core\.proposalQueuePath\(/, 'queue loads through the authenticated CSRF-aware fetch via the validating path helper');
 assert.match(adminJS, /proposalQueueSummary\(/, 'queue status renders through the shared summary helper');
 assert.match(adminJS, /proposalDisplayNote\(/, 'head notes render with redaction tombstones');
 assert.match(adminJS, /proposalLayer/, 'candidate geometry previews on its own review layer');
