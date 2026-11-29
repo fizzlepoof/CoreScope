@@ -1252,6 +1252,26 @@
         if (draft && draft.value === submittedDraft) draft.value = '';
         setProposalDecisionStatus(result.status ? core.proposalDecisionText(result) : (result.confirmation || 'Moderation saved.'));
         history = refreshProposalAfterWrite(review, action, body, result, submittedFields, redactedEvent);
+      } else if (action === 'redact-event' && result.redacted && result.eventId === body.eventId) {
+        // A successful mask belongs to the proposal, not only the view object
+        // that started the POST. Reopening the same thread creates a new review
+        // object; reconcile it only when it has no newer work in flight.
+        var current = proposalReview;
+        if (current && current.proposal.proposalId === body.proposalId &&
+          !current.writing && !current.historyRequest) {
+          var currentHead = Object.assign({}, current.proposal);
+          if ((redactedEvent.kind === 'submitted' || redactedEvent.kind === 'revision') &&
+            redactedEvent.revision === body.expectedRevision && !currentHead.noteRedacted) {
+            currentHead.note = '';
+            currentHead.noteRedacted = true;
+            currentHead.revision = Math.max(Number(currentHead.revision) || 0, body.expectedRevision + 1);
+          }
+          current.event = null;
+          renderSelectedProposal(current, currentHead);
+          setProposalDecisionStatus(result.confirmation || 'Moderation saved.');
+          renderProposalHistory(current, []);
+          history = loadProposalHistory(current, current.page ? current.page.offset : 0);
+        }
       }
       var queue = loadProposalQueue().then(function (page) {
         if (!ownsView() || !page) return;
