@@ -90,6 +90,10 @@ STUB
 cat > "$scratch/bin/cp" <<'STUB'
 #!/usr/bin/env bash
 set -eu
+if [ "${FAIL_RESTORE_COPY:-no}" = yes ] && [ "$1" = "$FIXTURE/archive/config.json" ]; then
+  echo 'injected restore copy failure' >&2
+  exit 1
+fi
 "$REAL_CP" "$@"
 if [ "${CHECKPOINT_ON_COPY:-no}" = yes ] && [ "$1" = "$CONTAINER_DATA/admin.db" ]; then
   # The copied main file is readable but is missing the committed WAL row.
@@ -98,7 +102,19 @@ if [ "${CHECKPOINT_ON_COPY:-no}" = yes ] && [ "$1" = "$CONTAINER_DATA/admin.db" 
   printf 'checkpoint observed\n' > "$FIXTURE/checkpoint"
 fi
 STUB
-chmod +x "$scratch/bin/docker" "$scratch/bin/cp"
+cat > "$scratch/bin/sqlite3" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+"$REAL_SQLITE" "$@"
+last=${!#}
+case "$SQLITE_LATE_FAILURE:$last" in
+  journal:'PRAGMA journal_mode=DELETE;'|check:*'PRAGMA foreign_key_check;'*)
+    touch "$FIXTURE/sqlite-failure-injected"
+    exit 73
+    ;;
+esac
+STUB
+chmod +x "$scratch/bin/docker" "$scratch/bin/cp" "$scratch/bin/sqlite3"
 real_cp=$(command -v cp)
 
 fixture() {
@@ -115,6 +131,8 @@ fixture() {
   stop_leaves_running=no
   checkpoint=no
   truncate_snapshot=no
+  sqlite_late_failure=no
+  fail_restore_copy=no
   mkdir -p "$prod" "$root/work"
   printf 'synthetic current packet data\n' > "$prod/meshcore.db"
   printf '{}\n' > "$prod/config.json"
@@ -126,7 +144,8 @@ manage() (
     FIXTURE="$root" PROD_DATA_DIR="$prod" CONTAINER_DATA="$container_data" \
     RUNNING="$running" STOP_STATUS="$stop_status" STOP_LEAVES_RUNNING="$stop_leaves_running" \
     CHECKPOINT_ON_COPY="$checkpoint" TRUNCATE_SNAPSHOT="$truncate_snapshot" \
-    REAL_CP="$real_cp" MQTT_BROKER=mqtts://broker.example:8883 \
+    SQLITE_LATE_FAILURE="$sqlite_late_failure" FAIL_RESTORE_COPY="$fail_restore_copy" \
+    REAL_SQLITE="$sqlite" REAL_CP="$real_cp" MQTT_BROKER=mqtts://broker.example:8883 \
     bash "$manage_sh" "$@"
 )
 
@@ -360,6 +379,59 @@ restore_supports_archive_without_admin_state() {
     [ "$(< "$prod/meshcore.db")" = 'synthetic archive packet data' ]
 }
 
+backup_rejects_late_sqlite_failure() {
+  local mode=$1
+    fixture "late-backup-$mode"
+    "$sqlite" "$prod/admin.db" < "$scratch/admin-schema.sql" || return 1
+    sqlite_late_failure=$mode
+    if manage backup "$root/archive" > "$root/result" 2>&1; then
+      echo "backup accepted late SQLite $mode failure" >&2
+      return 1
+    fi
+    [ -e "$root/sqlite-failure-injected" ] && [ ! -e "$root/archive/admin.db" ] &&
+      [ ! -e "$root/archive/admin.db.sha256" ] || return 1
+}
+
+restore_rejects_late_sqlite_failure() {
+  fixture late-recovery
+  recoverable_archive || return 1
+  sqlite_late_failure=check
+  if restore --recover-admin; then
+    echo 'recovery accepted late SQLite failure' >&2
+    return 1
+  fi
+  [ -e "$root/sqlite-failure-injected" ] && [ ! -e "$root/compose.log" ] &&
+    [ ! -e "$prod/admin.db" ] && packet_state_is_unchanged
+}
+
+restore_does_not_install_admin_after_copy_failure() {
+  fixture restore-copy-failure
+  recoverable_archive || return 1
+  printf '{}\n' > "$root/archive/config.json"
+  fail_restore_copy=yes
+  if restore --recover-admin; then
+    echo 'recovery succeeded despite a failed config copy' >&2
+    return 1
+  fi
+  grep -q 'injected restore copy failure' "$root/result" &&
+    [ "$(< "$root/compose.log")" = 'stop prod' ] && [ ! -e "$prod/admin.db" ]
+}
+
+restore_preserves_corrupt_admin_without_weakening_backup() {
+  fixture corrupt-current-admin
+  packet_archive || return 1
+  printf 'not a current admin database\n' > "$prod/admin.db"
+  cp "$prod/admin.db" "$root/before.db" || return 1
+  if manage backup "$root/explicit-backup" > "$root/backup.log" 2>&1; then
+    echo 'explicit backup accepted corrupt admin state' >&2
+    return 1
+  fi
+  [ ! -e "$root/explicit-backup/admin.db" ] || return 1
+  restore || { cat "$root/result" >&2; return 1; }
+  cmp -s "$root/before.db" "$prod/admin.db" &&
+    [ "$(< "$prod/meshcore.db")" = 'synthetic archive packet data' ]
+}
+
 run backup_survives_checkpoint_between_raw_copies
 run backup_includes_container_only_wal
 run backup_verifies_admin_schema
@@ -374,4 +446,9 @@ run restore_aborts_if_stop_fails
 run restore_aborts_if_prod_is_still_running
 run restore_rejects_existing_admin_sidecars
 run restore_supports_archive_without_admin_state
+run backup_rejects_late_sqlite_failure journal
+run backup_rejects_late_sqlite_failure check
+run restore_rejects_late_sqlite_failure
+run restore_does_not_install_admin_after_copy_failure
+run restore_preserves_corrupt_admin_without_weakening_backup
 [ "$failures" = 0 ] || exit 1
