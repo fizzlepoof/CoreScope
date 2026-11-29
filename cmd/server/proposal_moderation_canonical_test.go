@@ -440,7 +440,7 @@ func TestEventRedactionOfHeadAdvancesRevision(t *testing.T) {
 
 	masked := postModeration(t, srv, session, csrf,
 		"/api/admin/proposals/hash-regions/redact-event", srv.handleAdminProposalEventRedact,
-		eventRedactPayload(submittedEventID, "visitor note contained an email address"))
+		eventRedactPayload(seeded.ProposalID, seeded.Revision, submittedEventID, "visitor note contained an email address"))
 	if masked.Code != http.StatusOK {
 		t.Fatalf("event redaction: want 200, got %d: %s", masked.Code, masked.Body.String())
 	}
@@ -485,7 +485,7 @@ func TestEventRedactionOfHeadAdvancesRevision(t *testing.T) {
 	}
 	maskComment := postModeration(t, srv, session, csrf,
 		"/api/admin/proposals/hash-regions/redact-event", srv.handleAdminProposalEventRedact,
-		eventRedactPayload(commentEventID, "admin label cleanup"))
+		eventRedactPayload(seeded.ProposalID, headAfter.Revision, commentEventID, "admin label cleanup"))
 	if maskComment.Code != http.StatusOK {
 		t.Fatalf("mask comment event: want 200, got %d: %s", maskComment.Code, maskComment.Body.String())
 	}

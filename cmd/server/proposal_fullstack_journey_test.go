@@ -549,7 +549,7 @@ func TestFullStackRedactionTombstonesReadBackThroughRegisteredRoutes(t *testing.
 	}
 
 	eventRedactStatus, _ := j.moderate("redact-event", moderationRequest{
-		ProposalID: target.ProposalID, ExpectedRevision: target.Revision,
+		ProposalID: target.ProposalID, ExpectedRevision: target.Revision + 1,
 		ProposalEventID: submittedEventID, Reason: "submitted note masked too",
 	})
 	if eventRedactStatus != http.StatusOK {
@@ -573,7 +573,7 @@ func TestFullStackRedactionTombstonesReadBackThroughRegisteredRoutes(t *testing.
 
 	// Masking an already-masked row conflicts instead of silently re-writing.
 	doubleStatus, _ := j.moderate("redact-event", moderationRequest{
-		ProposalID: target.ProposalID, ExpectedRevision: target.Revision,
+		ProposalID: target.ProposalID, ExpectedRevision: target.Revision + 1,
 		ProposalEventID: submittedEventID, Reason: "second attempt",
 	})
 	if doubleStatus == http.StatusOK {

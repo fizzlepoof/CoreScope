@@ -221,8 +221,10 @@ func redactPayload(proposalID, revision int64, reason string) string {
 		",\"reason\":\"" + reason + "\"}"
 }
 
-func eventRedactPayload(eventID int64, reason string) string {
-	return "{\"eventId\":" + fmt.Sprintf("%d", eventID) +
+func eventRedactPayload(proposalID, revision, eventID int64, reason string) string {
+	return "{\"proposalId\":" + fmt.Sprintf("%d", proposalID) +
+		",\"expectedRevision\":" + fmt.Sprintf("%d", revision) +
+		",\"eventId\":" + fmt.Sprintf("%d", eventID) +
 		",\"reason\":\"" + reason + "\"}"
 }
 
@@ -770,7 +772,7 @@ func TestAdminProposalEventRedactionMasksComment(t *testing.T) {
 	}
 	masked := postModeration(t, srv, session, csrf, "/api/admin/proposals/hash-regions/redact-event",
 		srv.handleAdminProposalEventRedact,
-		eventRedactPayload(commentEventID, "visitor leaked personal data"))
+		eventRedactPayload(seeded.ProposalID, seeded.Revision, commentEventID, "visitor leaked personal data"))
 	if masked.Code != http.StatusOK {
 		t.Fatalf("mask comment row: want 200, got %d: %s", masked.Code, masked.Body.String())
 	}
