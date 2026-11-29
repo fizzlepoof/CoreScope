@@ -1075,6 +1075,9 @@ var ErrProposalApprovedLimitReached = errors.New("approved hash region capacity 
 // child is never published against a missing parent.
 var ErrProposalParentUnapproved = errors.New("proposal parent is no longer an approved hash region")
 
+// ErrProposalRetryUnverifiable avoids comparing a note that was redacted.
+var ErrProposalRetryUnverifiable = errors.New("could not verify this retry; no new proposal was created")
+
 // ErrProposalRedactionTargetMissing is returned when a redaction names a
 // record that is not there (or is already redacted and holds nothing to mask).
 var ErrProposalRedactionTargetMissing = errors.New("redaction target is not present")
@@ -1245,6 +1248,7 @@ type proposalSubmissionSnapshot struct {
 	parentName string
 	note       string
 	geometry   string
+	submitted  string
 }
 
 // submittedSnapshotWithKeyTx returns the earliest 'submitted' event whose
@@ -1258,15 +1262,15 @@ type proposalSubmissionSnapshot struct {
 // name/capacity path instead of being silently acknowledged as some other
 // thread that merely shares the key.
 func submittedSnapshotWithKeyTx(tx *sql.Tx, keyHash, regionName, parent, noteText, geometryText string) (*proposalSubmissionSnapshot, error) {
-	query := `SELECT e.proposal_id, e.name, e.parent_name, e.note, e.geometry_json
+	query := `SELECT e.proposal_id, e.name, e.parent_name, e.note, e.geometry_json, e.created_at
 		FROM hash_region_proposal_events e
 		JOIN hash_region_proposals p ON p.id = e.proposal_id
-		WHERE e.kind = 'submitted' AND p.submission_key_hash = ?
+		WHERE e.kind = 'submitted' AND e.redacted = 0 AND p.submission_key_hash = ?
 		  AND e.name = ? AND e.parent_name = ? AND e.note = ? AND e.geometry_json = ?
 		ORDER BY e.id ASC LIMIT 1`
 	var snap proposalSubmissionSnapshot
 	scanErr := tx.QueryRow(query, keyHash, regionName, parent, noteText, geometryText).
-		Scan(&snap.proposalID, &snap.name, &snap.parentName, &snap.note, &snap.geometry)
+		Scan(&snap.proposalID, &snap.name, &snap.parentName, &snap.note, &snap.geometry, &snap.submitted)
 	if scanErr == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -1290,6 +1294,8 @@ func submissionAckFromSnapshot(snap proposalSubmissionSnapshot) HashRegionPropos
 		Note:         snap.note,
 		GeometryJSON: snap.geometry,
 		Status:       proposalStatusPending,
+		SubmittedAt:  proposalTimestamp(snap.submitted),
+		UpdatedAt:    proposalTimestamp(snap.submitted),
 	}
 }
 
@@ -1610,13 +1616,21 @@ func (s *Store) ListHashRegionProposalRevisions(proposalID int64) ([]HashRegionP
 }
 
 // RecordHashRegionProposal stores one validated visitor submission.
-// The HTTP boundary has already canonicalised the name, checked the optional
-// parent against the approved set, and validated the geometry with the shared
+// The HTTP boundary canonicalises the name and validates the geometry with the shared
 // hash-region validators; this layer keeps the exact submitted fields, keeps
 // the pending queue from holding two threads for one name, caps how many
 // threads anonymous visitors can stack, and treats a repeated client token as
 // the SAME submission rather than a second candidate.
 func (s *Store) RecordHashRegionProposal(name, parentName, note, geometryJSON, submissionKey string) (HashRegionProposal, error) {
+	return s.recordHashRegionProposal(name, parentName, note, geometryJSON, submissionKey, false)
+}
+
+// RecordPublicHashRegionProposal validates the current parent in the same transaction as insertion.
+func (s *Store) RecordPublicHashRegionProposal(name, parentName, note, geometryJSON, submissionKey string) (HashRegionProposal, error) {
+	return s.recordHashRegionProposal(name, parentName, note, geometryJSON, submissionKey, true)
+}
+
+func (s *Store) recordHashRegionProposal(name, parentName, note, geometryJSON, submissionKey string, requireParent bool) (HashRegionProposal, error) {
 	regionName := normalizeProposalRegionName(name)
 	parent := normalizeProposalRegionName(parentName)
 	noteText := strings.TrimSpace(note)
@@ -1648,6 +1662,19 @@ func (s *Store) RecordHashRegionProposal(name, parentName, note, geometryJSON, s
 		keyHash = hashToken(trimmedKey)
 	}
 	if len(keyHash) > 0 {
+		var redacted int
+		err := tx.QueryRow(`SELECT EXISTS(
+			SELECT 1 FROM hash_region_proposal_events e
+			JOIN hash_region_proposals p ON p.id = e.proposal_id
+			WHERE e.kind = 'submitted' AND e.redacted = 1 AND p.submission_key_hash = ?
+			  AND e.name = ? AND e.parent_name = ? AND e.geometry_json = ?
+		)`, keyHash, regionName, parent, geometryText).Scan(&redacted)
+		if err != nil {
+			return HashRegionProposal{}, fmt.Errorf("look up unverifiable submission: %w", err)
+		}
+		if redacted != 0 {
+			return HashRegionProposal{}, ErrProposalRetryUnverifiable
+		}
 		snapshot, snapshotErr := submittedSnapshotWithKeyTx(tx, keyHash, regionName, parent, noteText, geometryText)
 		if snapshotErr != nil {
 			return HashRegionProposal{}, snapshotErr
@@ -1663,6 +1690,15 @@ func (s *Store) RecordHashRegionProposal(name, parentName, note, geometryJSON, s
 		}
 	}
 
+	if requireParent && parent != "" {
+		approved, err := proposalNameApprovedTx(tx, parent)
+		if err != nil {
+			return HashRegionProposal{}, err
+		}
+		if !approved {
+			return HashRegionProposal{}, ErrProposalParentUnapproved
+		}
+	}
 	approved, approvedErr := proposalNameApprovedTx(tx, regionName)
 	if approvedErr != nil {
 		return HashRegionProposal{}, approvedErr
@@ -1705,7 +1741,9 @@ func (s *Store) RecordHashRegionProposal(name, parentName, note, geometryJSON, s
 	if err := tx.Commit(); err != nil {
 		return HashRegionProposal{}, fmt.Errorf("commit proposal: %w", err)
 	}
-	return readProposalDB(s.db, threadID)
+	return submissionAckFromSnapshot(proposalSubmissionSnapshot{
+		proposalID: threadID, name: regionName, parentName: parent, note: noteText, geometry: geometryText, submitted: now,
+	}), nil
 }
 
 // ReviseHashRegionProposal records an admin correction as a NEW version.

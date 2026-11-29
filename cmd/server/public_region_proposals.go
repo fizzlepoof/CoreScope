@@ -291,30 +291,19 @@ func (s *Server) handlePublicProposalSubmission(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusBadRequest, cleanErr.Error())
 		return
 	}
-	if candidate.ParentName != "" {
-		approved, approvedErr := s.admin.ListHashRegionDefinitions()
-		if approvedErr != nil {
-			log.Printf("[proposals] approved set before submit failed: %v", approvedErr)
-			writeError(w, http.StatusInternalServerError, "failed to read approved hash regions")
+	recorded, recordErr := s.admin.RecordPublicHashRegionProposal(
+		candidate.Name, candidate.ParentName, candidate.Note,
+		candidate.GeometryJSON, strings.TrimSpace(body.SubmissionKey))
+	if recordErr != nil {
+		if errors.Is(recordErr, admindb.ErrProposalRetryUnverifiable) {
+			writeError(w, http.StatusConflict, admindb.ErrProposalRetryUnverifiable.Error())
 			return
 		}
-		selected := false
-		for _, definition := range approved {
-			if definition.Name == candidate.ParentName {
-				selected = true
-				break
-			}
-		}
-		if !selected {
+		if errors.Is(recordErr, admindb.ErrProposalParentUnapproved) {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf(
 				"selected parent %q is not an approved hash region", candidate.ParentName))
 			return
 		}
-	}
-	recorded, recordErr := s.admin.RecordHashRegionProposal(
-		candidate.Name, candidate.ParentName, candidate.Note,
-		candidate.GeometryJSON, strings.TrimSpace(body.SubmissionKey))
-	if recordErr != nil {
 		if errors.Is(recordErr, admindb.ErrProposalNameTaken) {
 			writeError(w, http.StatusBadRequest, recordErr.Error())
 			return

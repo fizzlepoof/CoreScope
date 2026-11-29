@@ -391,13 +391,42 @@ func TestHandlePublicProposalRetryAfterVisitorNoteRedaction(t *testing.T) {
 	if err := srv.admin.RedactHashRegionProposalEvent(events[0].ProposalEventID, "fixture redaction", 0, "fixture admin"); err != nil {
 		t.Fatal(err)
 	}
-	retry := submitPublicProposal(t, srv, body)
-	if retry.Code != http.StatusOK || retry.Body.String() != first.Body.String() {
-		t.Fatalf("exact retry must preserve the original acknowledgement after note redaction: %d %s", retry.Code, retry.Body)
-	}
 	newBody := strings.Replace(body, "fixture note", "different note", 1)
-	if fresh := submitPublicProposal(t, srv, newBody); fresh.Code != http.StatusBadRequest {
-		t.Fatalf("an edited note must not acknowledge a different pending payload: %d %s", fresh.Code, fresh.Body)
+	check := func() {
+		t.Helper()
+		original := submitPublicProposal(t, srv, body)
+		altered := submitPublicProposal(t, srv, newBody)
+		if original.Code != http.StatusConflict || altered.Code != http.StatusConflict || original.Body.String() != altered.Body.String() {
+			t.Fatalf("redacted retries must receive the same neutral conflict: %d %s / %d %s", original.Code, original.Body, altered.Code, altered.Body)
+		}
+	}
+	check()
+	head, err := srv.admin.GetHashRegionProposal(receipt.ProposalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.admin.RejectHashRegionProposal(receipt.ProposalID, head.Revision, "fixture rejection", 0, "fixture admin"); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	pending, err := srv.admin.ListPendingHashRegionProposals(10, 0)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("retries must not create pending proposals: %+v (%v)", pending, err)
+	}
+	rejected, err := srv.admin.ListHashRegionProposals("rejected", 10, 0)
+	if err != nil || len(rejected) != 1 || rejected[0].ProposalID != receipt.ProposalID {
+		t.Fatalf("retries must not create other threads: %+v (%v)", rejected, err)
+	}
+	events, err = srv.admin.ListHashRegionProposalEvents(receipt.ProposalID, 10, 0)
+	if err != nil || len(events) != 3 {
+		t.Fatalf("retries must not create events: %+v (%v)", events, err)
+	}
+	freshBody := strings.Replace(body, "fixture-redaction-key", "fresh-key", 1)
+	if fresh := submitPublicProposal(t, srv, freshBody); fresh.Code != http.StatusOK {
+		t.Fatalf("fresh token after rejection: %d %s", fresh.Code, fresh.Body)
+	}
+	if _, err := srv.admin.RecordPublicHashRegionProposal("#different bay", "", "fixture note", events[0].SnapshotGeometryJSON, "fixture-redaction-key"); err != nil {
+		t.Fatalf("different identifiable payload with the same token: %v", err)
 	}
 }
 
