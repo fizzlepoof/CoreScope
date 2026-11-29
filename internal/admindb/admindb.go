@@ -1615,9 +1615,21 @@ func (s *Store) ReviseHashRegionProposal(proposalID, expectedRevision int64, nam
 	}
 	revision := head.Revision + 1
 	now := proposalNowText()
+	// A clean replacement note IS the un-masking path: once an administrator
+	// writes fresh content over a masked head, the live candidate no longer
+	// carries anything the redaction ordered removed, so the flag must clear
+	// with it. Leaving note_redacted stuck at 1 would keep queue tombstones
+	// claiming the head is masked while it visibly shows new text — and would
+	// lock the thread out of its own redaction control (double-mask conflict).
+	replacementRedacted := 0
+	if len(noteText) == 0 {
+		if head.NoteRedacted {
+			replacementRedacted = 1
+		}
+	}
 	if _, updateErr := tx.Exec(
-		"UPDATE hash_region_proposals SET name = ?, parent_name = ?, note = ?, geometry_json = ?, revision = ?, updated_at = ? WHERE id = ?",
-		regionName, parent, noteText, geometryText, revision, now, proposalID,
+		"UPDATE hash_region_proposals SET name = ?, parent_name = ?, note = ?, geometry_json = ?, revision = ?, note_redacted = ?, updated_at = ? WHERE id = ?",
+		regionName, parent, noteText, geometryText, revision, replacementRedacted, now, proposalID,
 	); updateErr != nil {
 		return HashRegionProposal{}, fmt.Errorf("apply proposal correction: %w", updateErr)
 	}
@@ -1910,9 +1922,16 @@ func (s *Store) RedactHashRegionProposalEvent(eventID int64, reason string, admi
 			return headErr
 		}
 		if head.Revision == targetRevision && !head.NoteRedacted {
+			// Redaction rewrites LIVE content, so it participates in the same
+			// optimistic-concurrency contract as every other write: bumping
+			// the revision here is what makes a correction drafted before the
+			// mask conflict instead of silently republishing the text that was
+			// just removed from history. The redaction event keeps recording
+			// targetRevision — the candidate version it masked — so permanent
+			// history and the conflict baseline stay distinct and both honest.
 			if _, err := tx.Exec(
-				"UPDATE hash_region_proposals SET note = '', note_redacted = 1, updated_at = ? WHERE id = ?",
-				now, targetProposalID,
+				"UPDATE hash_region_proposals SET note = '', note_redacted = 1, revision = ?, updated_at = ? WHERE id = ?",
+				head.Revision+1, now, targetProposalID,
 			); err != nil {
 				return fmt.Errorf("mask proposal head note: %w", err)
 			}
@@ -1956,9 +1975,13 @@ func (s *Store) RedactHashRegionProposalNote(proposalID, expectedRevision int64,
 		return ErrProposalRedactionTargetMissing
 	}
 	now := proposalNowText()
+	// Same contract as event redaction above: masking live content advances
+	// the revision so a stale correction written against the unmasked head
+	// conflicts instead of reintroducing the sensitive note. The tombstone
+	// event keeps recording head.Revision — the version whose note was masked.
 	if _, err := tx.Exec(
-		"UPDATE hash_region_proposals SET note = '', note_redacted = 1, updated_at = ? WHERE id = ?",
-		now, proposalID,
+		"UPDATE hash_region_proposals SET note = '', note_redacted = 1, revision = ?, updated_at = ? WHERE id = ?",
+		head.Revision+1, now, proposalID,
 	); err != nil {
 		return fmt.Errorf("mask proposal head note: %w", err)
 	}

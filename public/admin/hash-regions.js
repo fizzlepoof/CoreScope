@@ -1075,10 +1075,15 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }).then(function (result) {
+      // postModerationAction RESOLVES on success only; a server failure is
+      // caught below. Callers clear their draft boxes from the success path's
+      // return value, never from a bare .then(), so a rejected 409 or refused
+      // write leaves the administrator's unsaved reason/comment intact.
       setProposalDecisionStatus(result.status ? core.proposalDecisionText(result) : 'Saved at revision ' + Number(result.revision || 0) + '.');
-      return loadProposalQueue();
+      return loadProposalQueue().then(function () { return true; });
     }).catch(function (error) {
       setProposalDecisionStatus('Moderation failed: ' + (error.message || String(error)));
+      return false;
     });
   }
 
@@ -1281,7 +1286,9 @@
       setProposalDecisionStatus('Rejection requires an administrator-written reason.');
       return;
     }
-    postModerationAction('reject', { reason: reason }).then(function () { proposalRejectReason.value = ''; });
+    postModerationAction('reject', { reason: reason }).then(function (written) {
+      if (written) proposalRejectReason.value = '';
+    });
   });
   proposalReviseBtn.addEventListener('click', function () {
     if (!selectedProposal) return;
@@ -1327,7 +1334,9 @@
       setProposalDecisionStatus('A comment needs text before it is added.');
       return;
     }
-    postModerationAction('comment', { comment: comment }).then(function () { proposalCommentInput.value = ''; });
+    postModerationAction('comment', { comment: comment }).then(function (written) {
+      if (written) proposalCommentInput.value = '';
+    });
   });
 
   loadCounties();

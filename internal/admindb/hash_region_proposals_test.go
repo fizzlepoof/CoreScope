@@ -479,8 +479,10 @@ func TestProposalHeadNoteRedactionMasksTheQueue(t *testing.T) {
 		t.Fatalf("redact the live head note: %v", err)
 	}
 	head := proposalHead(t, store, id)
-	if !head.NoteRedacted || head.Note != "" || head.Revision != 1 || head.ProposalName != "#visitor-region" {
-		t.Fatalf("head redaction must keep the thread intact: head=%+v", head)
+	// PRO-1427 finding 5: masking live content participates in the revision/
+	// conflict contract, so the head advances exactly one version.
+	if !head.NoteRedacted || head.Note != "" || head.Revision != 2 || head.ProposalName != "#visitor-region" {
+		t.Fatalf("head redaction must keep the thread intact and advance its revision: head=%+v", head)
 	}
 	events, err := store.ListHashRegionProposalEvents(id, 200, 0)
 	if err != nil || len(events) != 2 {
@@ -496,11 +498,11 @@ func TestProposalHeadNoteRedactionMasksTheQueue(t *testing.T) {
 	if tombstone.SnapshotName != "#visitor-region" || tombstone.SnapshotGeometryJSON != proposalGeometry {
 		t.Fatalf("head redaction must keep the candidate snapshot: %+v", tombstone)
 	}
-	if err := store.RedactHashRegionProposalNote(id, 1, "nothing left to mask", 7, "admin-one"); err != ErrProposalRedactionTargetMissing {
+	if err := store.RedactHashRegionProposalNote(id, 2, "nothing left to mask", 7, "admin-one"); err != ErrProposalRedactionTargetMissing {
 		t.Fatalf("second head redaction: got %v", err)
 	}
 
-	approved, err := store.ApproveHashRegionProposal(id, 1, 100, "admin-one")
+	approved, err := store.ApproveHashRegionProposal(id, 2, 100, "admin-one")
 	if err != nil || approved.Status != "approved" {
 		t.Fatalf("approve after head redaction: got=%+v err=%v", approved, err)
 	}

@@ -393,7 +393,8 @@ func TestRedactionAdvancesRevisionSoStaleCorrectionConflicts(t *testing.T) {
 	// redaction conflicts stale work, it does not freeze the thread.
 	fresh := postModeration(t, srv, session, csrf,
 		"/api/admin/proposals/hash-regions/revise", srv.handleAdminProposalRevise,
-		revisePayload(seeded.ProposalID, headAfter.Revision, "corrected bay", barePolygonA()))
+		reviseWithNotePayload(seeded.ProposalID, headAfter.Revision, "corrected bay",
+			"clean replacement note", barePolygonA()))
 	if fresh.Code != http.StatusOK {
 		t.Fatalf("correction at the post-redaction revision: want 200, got %d: %s",
 			fresh.Code, fresh.Body.String())
@@ -406,8 +407,11 @@ func TestRedactionAdvancesRevisionSoStaleCorrectionConflicts(t *testing.T) {
 	if corrErr != nil {
 		t.Fatalf("read thread after fresh correction: %v", corrErr)
 	}
-	if corrected.Note != "visitor note" && corrected.Note == "" {
-		t.Errorf("clean replacement must persist its note, got %q", corrected.Note)
+	if corrected.Note != "clean replacement note" {
+		t.Errorf("clean replacement must persist its fresh note, got %q", corrected.Note)
+	}
+	if corrected.NoteRedacted {
+		t.Errorf("clean replacement at the post-redaction revision must clear note_redacted, got flag=true")
 	}
 }
 
@@ -497,7 +501,8 @@ func TestEventRedactionOfHeadAdvancesRevision(t *testing.T) {
 	// A correction at the current revision still succeeds after all this.
 	fresh := postModeration(t, srv, session, csrf,
 		"/api/admin/proposals/hash-regions/revise", srv.handleAdminProposalRevise,
-		revisePayload(seeded.ProposalID, unchanged.Revision, "corrected bay", barePolygonA()))
+		reviseWithNotePayload(seeded.ProposalID, unchanged.Revision, "corrected bay",
+			"clean replacement note", barePolygonA()))
 	if fresh.Code != http.StatusOK {
 		t.Fatalf("correction at the current revision: want 200, got %d: %s",
 			fresh.Code, fresh.Body.String())
@@ -511,7 +516,17 @@ func TestEventRedactionOfHeadAdvancesRevision(t *testing.T) {
 	if clean.NoteRedacted {
 		t.Errorf("clean replacement note must clear note_redacted, got flag=true note=%q", clean.Note)
 	}
-	if clean.Note != "visitor note" {
-		t.Errorf("clean replacement must persist the submitted-equivalent note through revise, got %q", clean.Note)
+	if clean.Note != "clean replacement note" {
+		t.Errorf("clean replacement must persist its own fresh note through revise, got %q", clean.Note)
 	}
+}
+
+// reviseWithNotePayload posts the full revise contract including a note, so
+// clean-replacement semantics (finding 5) are observable through the registered
+// handler rather than only through the store.
+func reviseWithNotePayload(proposalID, revision int64, name, note, geometry string) string {
+	return "{\"proposalId\":" + fmt.Sprintf("%d", proposalID) +
+		",\"expectedRevision\":" + fmt.Sprintf("%d", revision) +
+		",\"name\":\"" + name + "\",\"note\":\"" + note +
+		"\",\"geometry\":" + geometry + "}"
 }
