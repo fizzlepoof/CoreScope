@@ -342,6 +342,10 @@
   function clearCountySelection() {
     if (!countySelection.length) return;
     countySelection = [];
+    countyRowNodes.forEach(function (row) {
+      row.querySelector('input').checked = false;
+      row.classList.remove('is-selected');
+    });
     invalidateCountyGeometry();
     invalidateReviewedProposal();
     updateCountySelectionStatus();

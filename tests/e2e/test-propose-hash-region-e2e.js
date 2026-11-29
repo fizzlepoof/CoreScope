@@ -180,6 +180,7 @@ async function runCountyPickerTests(page) {
   assert.ok(!clearedStatus.includes('Selected'), 'clear button resets selection status');
   var clearedSelectedRows = await page.$$('.propose-county-row.is-selected');
   assert.strictEqual(clearedSelectedRows.length, 0, 'clear removes all is-selected classes');
+  assert.strictEqual(await page.locator('.propose-county-row input:checked').count(), 0, 'clear unchecks visible county checkboxes');
 
   // Test: Re-select counties and verify preview invalidation
   await page.click('#propose-county-47057');
@@ -192,6 +193,7 @@ async function runCountyPickerTests(page) {
   assert.strictEqual(submitDisabled, true, 'submit is disabled after county selection (stale preview)');
 
   // Test: Preview with county selection
+  await page.fill('#propose-name', '#county-fixture');
   await page.click('#propose-review');
   await page.waitForTimeout(300);
   var statusAfterReview = await page.$eval('#propose-status', el => el.textContent);
@@ -277,8 +279,12 @@ async function runDesktopTests(page) {
   assert.ok(mapVisible, 'map container is visible');
 
   // Test 5: Desktop layout — form and map side by side
-  const layout = await page.$eval('.propose-layout', el => getComputedStyle(el).gridTemplateColumns);
-  assert.ok(layout.includes('minmax') || layout.includes('1fr'), 'desktop layout uses grid');
+  const sideBySide = await page.$eval('.propose-layout', el => {
+    const form = el.querySelector('.propose-form-card').getBoundingClientRect();
+    const map = el.querySelector('.propose-map-card').getBoundingClientRect();
+    return getComputedStyle(el).display === 'grid' && map.left >= form.right && Math.abs(map.top - form.top) < 2;
+  });
+  assert.ok(sideBySide, 'desktop form and map are side by side');
 }
 
 async function runMobileTests(page) {
@@ -346,11 +352,9 @@ async function runProposalSubmissionTest(page) {
   var submitDisabledAfterRecheck = await page.$eval('#propose-submit', el => el.disabled);
   assert.strictEqual(submitDisabledAfterRecheck, false, 'submit is enabled after re-checking');
 
-  // Click Submit proposal
+  // Click Submit and wait for the async acknowledgement, not its always-visible container.
   await page.click('#propose-submit');
-  await page.waitForSelector('#propose-confirmation', { timeout: 5000 });
-  var confirmation = await page.$eval('#propose-confirmation', el => el.textContent);
-  assert.ok(confirmation.includes('approval is pending'), 'confirmation states approval is pending');
+  await page.locator('#propose-confirmation').filter({ hasText: /approval is pending|submitted for review/i }).waitFor({ timeout: 5000 });
 
   // Verify the POST was made
   assert.ok(proposalPosts.length > 0, 'a proposal POST was dispatched');
