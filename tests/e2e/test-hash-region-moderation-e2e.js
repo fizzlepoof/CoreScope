@@ -115,9 +115,13 @@ async function fixture(run) {
         if (action === 'redact-event') {
           const target = rows.find(row => row.eventId === body.eventId);
           assert.ok(target && !target.redacted, 'an unmasked event belongs to the posted thread');
+          if (['submitted', 'revision'].includes(target.kind) && target.revision === proposal.revision && !proposal.noteRedacted) {
+            Object.assign(proposal, { note: '', noteRedacted: true, revision: proposal.revision + 1 });
+          }
           target.redacted = true;
           target.note = '';
-          rows.push(event(proposal, nextId, body.reason, candidate, 'redaction'));
+          rows.push({ ...event(proposal, nextId, body.reason, null, 'redaction'), revision: target.revision,
+            redactionTargetId: target.eventId });
           return send({ eventId: target.eventId, redacted: true, confirmation: 'Recorded row masked.' });
         }
         if (action === 'revise') {
@@ -130,9 +134,10 @@ async function fixture(run) {
           proposal.status = 'approved';
           rows.push(event(proposal, nextId, '', JSON.parse(proposal.geometryJson), 'approve'));
         } else if (action === 'redact') {
+          rows.push(event(proposal, nextId, body.reason, JSON.parse(proposal.geometryJson), 'redaction'));
           proposal.note = '';
           proposal.noteRedacted = true;
-          rows.push(event(proposal, nextId, body.reason, JSON.parse(proposal.geometryJson), 'redaction'));
+          proposal.revision++;
         } else {
           assert.fail('unexpected fixture moderation action: ' + action);
         }
@@ -304,10 +309,29 @@ test('owned writes refresh the active page, candidate revision, and a head leavi
   await rows(page).getByText('synthetic head mask').waitFor();
   assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.');
   await page.locator('#proposal-approve-btn').click();
-  await text(page, '#proposal-selected-status', 'revision 2 (approved)');
-  await rows(page).getByText('approve · r2').waitFor();
+  await text(page, '#proposal-selected-status', 'revision 3 (approved)');
+  await rows(page).getByText('approve · r3').waitFor();
   await page.locator('.proposal-thread-card').filter({ hasText: '#corrected-fixture' }).waitFor({ state: 'detached' });
   assert.ok(gets.slice(1).every(read => read.offset === 100));
+}));
+
+test('masking the live event refreshes the head even outside the queue filter', { timeout: 20000 }, () => fixture(async h => {
+  const { page, a, events, writes } = h;
+  Object.assign(events.get(11)[0], { kind: 'submitted', note: a.note });
+  await review(page, '#fixture-a');
+  await rows(page).getByText(a.note).waitFor();
+  await page.locator('#proposal-approve-btn').click();
+  await page.locator('.proposal-thread-card').filter({ hasText: '#fixture-a' }).waitFor({ state: 'detached' });
+  await rows(page).getByText(a.note).click();
+  await page.locator('#proposal-redact-reason').fill('synthetic live event mask');
+  await page.locator('#proposal-event-redact-btn').click();
+  await rows(page).getByText('[redacted', { exact: false }).waitFor();
+  assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.', 'the masked head note must not linger');
+  await text(page, '#proposal-selected-status', 'revision 2 (approved)');
+  await page.locator('#proposal-comment-input').fill('comment after mask');
+  await page.locator('#proposal-comment-form button').click();
+  await rows(page).getByText('comment after mask').waitFor();
+  assert.equal(writes[2].body.expectedRevision, 2);
 }));
 
 test('a delayed write from retired A cannot refresh B or erase B drafts; current failures retain drafts', { timeout: 20000 }, () => fixture(async h => {
