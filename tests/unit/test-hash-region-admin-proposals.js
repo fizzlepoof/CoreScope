@@ -267,3 +267,156 @@ async function adminRegression(name, test) {
   }
   console.log('admin proposal correction and redaction controls speak the real server contract');
 })();
+
+// ── PRO-1427 finding 5: a FAILED moderation action must retain the unsaved
+// admin draft. The production handlers clear the rejection reason and comment
+// box as soon as the POST promise settles, but postModerationAction resolves
+// (it does not reject) after a server failure — so a conflicting or refused
+// write silently erased whatever the administrator had typed. These cases
+// drive the real registered click/submit handlers against a failing backend
+// and assert the draft text survives; they are behavioral, not source regex.
+
+function failingAdminHarness(failPaths) {
+  const vm = require('vm');
+  function element(seed) {
+    const handlers = {};
+    return Object.assign({
+      handlers, children: [], value: '', checked: false, disabled: false,
+      style: { setProperty() {}, removeProperty() {} },
+      classList: { toggle() {}, add() {}, remove() {} },
+      textContent: '',
+      setAttribute() {}, getAttribute() { return ''; },
+      querySelector() { return element(); }, querySelectorAll() { return []; },
+      addEventListener(type, callback) { handlers[type] = callback; },
+      fire(type, event = {}) { if (handlers[type]) handlers[type](event); },
+      appendChild(child) { this.children.push(child); },
+      removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
+      get firstChild() { return this.children[0]; },
+      get options() { return this.children; },
+    }, seed || {});
+  }
+  const elements = new Map();
+  const document = {
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, element());
+      return elements.get(id);
+    },
+    createElement: element, createTextNode: element, documentElement: element(),
+    cookie: 'corescope_admin_csrf=tok',
+    body: { classList: { add() {}, remove() {} }, appendChild() {} },
+  };
+  function layer() {
+    return { layers: [], addTo(target) { if (target && target.layers) target.layers.push(this); return this; },
+      clearLayers() { this.layers = []; }, getBounds() { return { isValid() { return true; } }; } };
+  }
+  const map = { handlers: {}, setView() { return this; }, on() {}, fitBounds() {},
+    getContainer() { return element(); }, getPane() { return null; } };
+  const L = { map() { return map; }, tileLayer: layer, layerGroup: layer, geoJSON: layer, polyline: layer };
+  const posts = [];
+  function respond(body) {
+    return { ok: true, status: 200, json() { return Promise.resolve(body); } };
+  }
+  const HISTORY_PAGE = { total: 1, events: [
+    { eventId: 1, proposalId: 4, revision: 1, kind: 'submitted', actorType: 'visitor', actorLabel: '',
+      note: 'visitor source note', redacted: false, snapshotName: '#new bay' },
+  ] };
+  function fetchImpl(url, opts) {
+    const path = String(url);
+    if (path === '/api/admin/me') return Promise.resolve(respond({ username: 'mod' }));
+    if (path === '/api/config/client') return Promise.resolve(respond({}));
+    if (path === '/api/admin/hash-regions') return Promise.resolve(respond({ hashRegionDefinitions: [] }));
+    if (path === '/geo/us-counties.geojson') return Promise.resolve(respond({ type: 'FeatureCollection', features: [] }));
+    if (path.startsWith('/api/admin/proposals/hash-regions')) {
+      if (!opts || opts.method !== 'POST') {
+        return Promise.resolve(respond(path.endsWith('/4') ? HISTORY_PAGE : queue));
+      }
+      posts.push({ path, body: JSON.parse(opts.body) });
+      if (failPaths.some((suffix) => path.endsWith(suffix))) {
+        return Promise.resolve({ ok: false, status: 409, json() {
+          return Promise.reject(new Error('proposal candidate changed concurrently'));
+        } });
+      }
+      return Promise.resolve(respond({ proposalId: 4, proposalName: '#new bay', parentName: '', revision: 2, status: 'pending' }));
+    }
+    throw new Error('unexpected fetch in failing admin harness: ' + path);
+  }
+  const consoleShim = { log() {}, warn() {}, error() {} };
+  const window = { addEventListener() {}, HashRegionAdminCore: core, location: {}, renderAccountMenu() {} };
+  vm.runInNewContext(adminJS, {
+    window, document, L, fetch: fetchImpl, console: consoleShim,
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    MutationObserver: class { observe() {} },
+    setTimeout, clearTimeout,
+    localStorage: { getItem() { return null; }, setItem() {} },
+  }, { filename: 'public/admin/hash-regions.js' });
+  function flush(rounds) {
+    let chain = Promise.resolve();
+    for (let i = 0; i < (rounds || 6); i++) chain = chain.then(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    return chain;
+  }
+  function control(id) { return document.getElementById(id); }
+  async function selectPendingThread() {
+    await flush(12);
+    assert.ok(control('proposal-queue-list').children.length, 'startup finished and the proposal queue rendered');
+    posts.length = 0;
+    const card = control('proposal-queue-list').children[0];
+    const reviewButton = card.children[0].children[1];
+    reviewButton.fire('click');
+    await flush(8);
+    posts.length = 0;
+  }
+  return { window, control, posts, flush, selectPendingThread };
+}
+
+const draftFailures = [];
+async function draftRegression(name, test) {
+  try { await test(); console.log('PASS: ' + name); }
+  catch (error) { draftFailures.push(error); console.error('FAIL: ' + name + '\n' + (error && error.stack)); }
+}
+
+(async () => {
+  await draftRegression('a failed rejection keeps the administrator-written reason in the box', async () => {
+    const h = failingAdminHarness(['/reject']);
+    await h.selectPendingThread();
+    h.control('proposal-reject-reason').value = 'duplicate of an approved site';
+    h.control('proposal-reject-btn').fire('click');
+    await h.flush(10);
+    const reject = h.posts.filter((p) => p.path.endsWith('/reject'))[0];
+    assert.ok(reject, 'the reasoned rejection dispatched one POST');
+    assert.equal(reject.body.reason, 'duplicate of an approved site', 'the draft reason reached the server');
+    assert.equal(h.control('proposal-reject-reason').value, 'duplicate of an approved site',
+      'a failed moderation write must NOT erase the unsaved rejection reason');
+    const status = h.control('proposal-decision-status').textContent;
+    assert.match(status, /failed/i, 'the failure is reported to the administrator, not swallowed');
+  });
+
+  await draftRegression('a failed comment keeps the typed comment in the box', async () => {
+    const h = failingAdminHarness(['/comment']);
+    await h.selectPendingThread();
+    h.control('proposal-comment-input').value = 'this shape overlaps the harbour line';
+    h.control('proposal-comment-form').fire('submit', { preventDefault() {} });
+    await h.flush(10);
+    const comment = h.posts.filter((p) => p.path.endsWith('/comment'))[0];
+    assert.ok(comment, 'the comment dispatched one POST');
+    assert.equal(comment.body.comment, 'this shape overlaps the harbour line', 'the draft comment reached the server');
+    assert.equal(h.control('proposal-comment-input').value, 'this shape overlaps the harbour line',
+      'a failed moderation write must NOT erase the unsaved comment draft');
+  });
+
+  await draftRegression('a SUCCESSFUL rejection still clears the reason box', async () => {
+    const h = failingAdminHarness([]); // no failing paths: success response
+    await h.selectPendingThread();
+    h.control('proposal-reject-reason').value = 'final decision reason';
+    h.control('proposal-reject-btn').fire('click');
+    await h.flush(10);
+    assert.ok(h.posts.filter((p) => p.path.endsWith('/reject')).length === 1, 'the rejection POST dispatched');
+    assert.equal(h.control('proposal-reject-reason').value, '',
+      'a successful write may clear the sent draft so the next thread starts clean');
+  });
+
+  if (draftFailures.length) {
+    console.error(draftFailures.length + ' moderation draft-retention regressions failed');
+    process.exit(1);
+  }
+  console.log('failed moderation writes retain unsaved admin drafts; successful writes clear them');
+})();
