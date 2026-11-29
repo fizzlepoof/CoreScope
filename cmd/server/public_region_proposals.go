@@ -118,7 +118,14 @@ func resolvePublicProposalGeometry(raw json.RawMessage) (string, json.RawMessage
 		if len(inner) == 0 || bytes.Equal(inner, []byte("null")) {
 			return "", nil, errors.New("Feature wrapper must include geometry")
 		}
-		return resolvePublicProposalGeometry(inner)
+		geometry, err := decodePublicGeoJSONEnvelope(inner)
+		if err != nil {
+			return "", nil, err
+		}
+		if geometry.Type != "Polygon" && geometry.Type != "MultiPolygon" {
+			return "", nil, errors.New("Feature.geometry must be a Polygon or MultiPolygon")
+		}
+		return geometry.Type, geometry.Coordinates, nil
 	default:
 		return "", nil, fmt.Errorf("GeoJSON type must be Polygon or MultiPolygon (got %q)", envelope.Type)
 	}
