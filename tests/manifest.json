@@ -7101,6 +7101,35 @@
       ]
     },
     {
+      "path": "tests/unit/test-region-proposal-submit.js",
+      "suite": "unit",
+      "command": [
+        "node",
+        "tests/unit/test-region-proposal-submit.js"
+      ],
+      "requirements": {
+        "environment": [],
+        "flags": []
+      },
+      "status": "active",
+      "statusEvidence": [
+        {
+          "source": "package.json",
+          "detail": "explicitly listed in the public region proposal test command"
+        },
+        {
+          "source": ".github/workflows/deploy.yml",
+          "detail": "explicit canonical unit step for the public region proposal submission surface"
+        }
+      ],
+      "classificationEvidence": [
+        {
+          "source": "tests/unit/test-region-proposal-submit.js",
+          "detail": "isolated Node/source assertions for the public proposal form wiring and shared parser"
+        }
+      ]
+    },
+    {
       "path": "tests/unit/test-region-visibility.js",
       "suite": "unit",
       "command": [

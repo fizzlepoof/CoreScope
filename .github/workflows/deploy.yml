@@ -129,6 +129,11 @@ jobs:
           node tests/unit/test-region-scope-ui.js
           node tests/unit/test-hash-region-admin.js
 
+      - name: Public region proposal submission surface contracts (PRO-1427)
+        run: |
+          set -e
+          node tests/unit/test-region-proposal-submit.js
+
       - name: 🛡️ Preflight XSS gate — actual --diff check (PR only)
         # The fixture self-test above (tests/integration/test-preflight-xss-gate.js) only
         # asserts the script's behavior against fixtures. It does NOT scan
