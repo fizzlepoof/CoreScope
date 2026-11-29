@@ -83,15 +83,17 @@ async function test(name, fn) {
 }
 
 async function run() {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     server.listen(PORT, async () => {
       console.log(`Test server running on http://localhost:${PORT}`);
-      const browser = await chromium.launch({
-        headless: true,
-        args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
-      });
+      let browser;
 
       try {
+        browser = await chromium.launch({
+          headless: true,
+          executablePath: process.env.CHROMIUM_PATH || undefined,
+          args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
+        });
         // Desktop test
         const desktopCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
         const desktopPage = await desktopCtx.newPage();
@@ -113,10 +115,17 @@ async function run() {
         await test('clearing counties uses the file currently in the chooser', () => runCountyUploadFallbackTest(desktopPage));
         await test('a retired county fetch cannot clear the reopened picker', () => runCountyRemountTest(desktopPage));
 
-        await browser.close();
+      } catch (error) {
+        process.exitCode = 1;
+        console.error('Test runner error:', error);
       } finally {
-        server.close();
-        resolve();
+        try {
+          if (browser) await browser.close();
+        } catch (error) {
+          reject(error);
+        } finally {
+          server.close(() => resolve());
+        }
       }
     });
   });
@@ -135,14 +144,27 @@ async function runCountyPickerTests(page) {
   assert.strictEqual(btnPressed, 'false', 'county mode button is not active initially');
 
   // Test: Click county mode button — picker should appear
+  let delayedCountyRequest = true;
+  const delayFirstCountyRequest = async route => {
+    if (!delayedCountyRequest || !route.request().url().includes('/geo/us-counties.geojson')) {
+      return route.continue();
+    }
+    delayedCountyRequest = false;
+    const response = await route.fetch();
+    await new Promise(resolve => setTimeout(resolve, 900));
+    return route.fulfill({ response });
+  };
+  await page.route('**/geo/us-counties.geojson', delayFirstCountyRequest);
   await page.click('#propose-county-mode');
-  await page.waitForTimeout(500); // allow county data fetch + render
+  await page.locator('.propose-county-state').first().waitFor({ timeout: 5000 });
   var pickerVisible = await page.$eval('#propose-county-picker', el => el.hidden === false);
   assert.ok(pickerVisible, 'county picker is visible after clicking mode button');
 
   // Test: State filter buttons appear
   var stateButtons = await page.$$('.propose-county-state');
   assert.ok(stateButtons.length >= 3, 'state filter buttons appear (TN, KY, OH)');
+  assert.strictEqual(delayedCountyRequest, false, 'county loading exercised the delayed response');
+  await page.unroute('**/geo/us-counties.geojson', delayFirstCountyRequest);
 
   // Test: Select TN state filter — county list should show TN counties
   await page.click('[data-county-state="TN"]');
