@@ -21,6 +21,17 @@ import (
 // with persisted readback through the store, exactly mirroring one admin's
 // approve-then-ordinary-save session.
 
+// editorSnapshot is what the admin editor page holds after its GET: the
+// definition list plus the saveRevision token that a later PUT must echo back.
+// The token is the whole compare-and-replace contract (finding 9) — a PUT
+// composed from an old snapshot carries the OLD token, and any publish since
+// the GET (a proposal approval, another admin's save) moved the live revision
+// past it, so the store refuses instead of erasing.
+type editorSnapshot struct {
+	HashRegionDefinitions []hashRegionDefinitionPayload `json:"hashRegionDefinitions"`
+	SaveRevision          int64                         `json:"saveRevision"`
+}
+
 func editorDefinitionsBody(t *testing.T, srv *Server) string {
 	t.Helper()
 	recorder := httptest.NewRecorder()
@@ -28,15 +39,14 @@ func editorDefinitionsBody(t *testing.T, srv *Server) string {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("editor GET: want 200, got %d: %s", recorder.Code, recorder.Body.String())
 	}
-	var body struct {
-		HashRegionDefinitions []hashRegionDefinitionPayload `json:"hashRegionDefinitions"`
-	}
-	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+	var snapshot editorSnapshot
+	if err := json.Unmarshal(recorder.Body.Bytes(), &snapshot); err != nil {
 		t.Fatalf("decode editor snapshot: %v", err)
 	}
-	encoded, err := json.Marshal(struct {
-		HashRegionDefinitions []hashRegionDefinitionPayload `json:"hashRegionDefinitions"`
-	}{HashRegionDefinitions: body.HashRegionDefinitions})
+	if snapshot.SaveRevision <= 0 {
+		t.Fatalf("editor GET must carry a positive saveRevision, got %d: %s", snapshot.SaveRevision, recorder.Body.String())
+	}
+	encoded, err := json.Marshal(snapshot)
 	if err != nil {
 		t.Fatalf("encode editor snapshot: %v", err)
 	}
