@@ -100,7 +100,7 @@ paginated review queue. Keep the normal approved-region editor available.
 A review shows the original validated submission, the latest candidate, a map
 comparison with approved boundaries, all revisions, and attributed administrator
 comments and decisions. An administrator may correct the name, parent,
-note/description, or geometry; each correction creates a new historical version.
+private candidate note, or geometry; each correction creates a new historical version.
 Discussion is optional, and **one authenticated administrator may approve**.
 
 | Action | Proposed result | Required protection |
@@ -116,6 +116,11 @@ second definition or duplicate the decision. Concurrent corrections, comments,
 and approvals must not silently overwrite or approve a stale candidate. A parent
 removed or renamed during review must produce a useful conflict, not an orphan.
 The definition-count limit must be enforced inside the approval transaction.
+Approval publishes the normalized name, parent and geometry, with an empty public
+description. Visitor and corrected candidate notes remain in admin-only proposal
+history, subject to the existing controlled redaction flow; they are never copied
+into the public description. An administrator may separately add a public
+description through the approved-region editor.
 
 A replacement submission using a previously rejected name must not create two
 active pending candidates if an administrator later reopens the old proposal.
@@ -136,7 +141,9 @@ identifier must be minimal and short-lived. This is not a claim that existing
 infrastructure or access logs already meet that policy; review those boundaries
 before implementation and avoid introducing new persistent visitor identifiers.
 
-Warn visitors not to include personal information or secrets in notes or files.
+Warn visitors not to include personal information or secrets in the name, note,
+or geometry files or pasted input; the note is visible to administrators only and
+is not published with approval.
 Controlled redaction is the exception to content retention: keep an event stating
 that content was redacted, not the sensitive value in an ordinary revision or
 comment. Define the backup/redaction recovery policy before shipping so restoring
@@ -219,7 +226,8 @@ The checkboxes below describe future acceptance, not work completed by this PR.
 
 | Boundary | Evidence required |
 | --- | --- |
-| Public intake | Valid Polygon/MultiPolygon upload and paste; preserved holes/members; optional parent/note; exact preview and pending confirmation; malformed/null/oversized/non-polygon/invalid-topology rejection without storing a proposal |
+| Public intake | Valid Polygon/MultiPolygon upload and paste; preserved holes/members; optional parent/note; exact preview and pending confirmation; malformed/null/oversized/non-polygon/invalid-topology rejection without storing a proposal; warning that notes remain admin-only |
+| Approval privacy | Private submitted and corrected notes remain in authenticated history; the approved name, parent and geometry publish once with an empty description; a later explicit public description is independent of private history |
 | Private review | No anonymous history access; required rejection reason; attributed revisions/comments; safe reopen/redaction; one administrator can approve; concurrent edits conflict rather than disappear |
 | Atomic publication | Retry-safe single insertion; parent/name/capacity rechecked against current state; no unrelated definition lost; approved definition readable in public APIs and both region map surfaces |
 | Packet and mesh semantics | Pending/rejected names never enter classification; approved names use the normal reload; no spatial node assignment, routing change, or firmware configuration |

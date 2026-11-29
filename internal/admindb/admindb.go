@@ -1887,13 +1887,11 @@ func (s *Store) ApproveHashRegionProposal(proposalID, expectedRevision, adminID 
 		}
 	}
 	now := proposalNowText()
-	description := ""
-	if !head.NoteRedacted {
-		description = head.Note
-	}
+	// Candidate notes remain in private proposal history; public descriptions
+	// are written separately through the approved-region editor.
 	if _, err := tx.Exec(
 		"INSERT INTO hash_regions (name, parent_name, description, color, geometry_json, created_at) VALUES (?,?,?,?,?,?)",
-		head.ProposalName, head.ParentName, description, "", head.GeometryJSON, now,
+		head.ProposalName, head.ParentName, "", "", head.GeometryJSON, now,
 	); err != nil {
 		return HashRegionProposal{}, fmt.Errorf("publish approved hash region: %w", err)
 	}

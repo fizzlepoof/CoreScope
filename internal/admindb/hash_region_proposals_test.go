@@ -348,7 +348,7 @@ func TestApproveHashRegionProposalPublishesAtomically(t *testing.T) {
 		t.Fatalf("approve a pending proposal: %+v err=%v", approved, err)
 	}
 
-	want := HashRegionDefinition{Name: "#visitor-region", ParentName: "#parent-region", Description: proposalNote, Color: "", GeometryJSON: proposalGeometry}
+	want := HashRegionDefinition{Name: "#visitor-region", ParentName: "#parent-region", Description: "", Color: "", GeometryJSON: proposalGeometry}
 	if published := definitionNamed(t, store, "#visitor-region"); published != want {
 		t.Fatalf("approved definition: got=%#v want=%#v", published, want)
 	}
@@ -397,6 +397,30 @@ func TestApproveHashRegionProposalPublishesAtomically(t *testing.T) {
 	names, err := store.ListHashRegions()
 	if err != nil || containsName(names, "#orphan-region") {
 		t.Fatalf("failed approval leaked into the ingestor's set: %v", names)
+	}
+}
+
+func TestApproveCorrectedProposalKeepsCandidateNotePrivate(t *testing.T) {
+	store := openTestStore(t)
+	seedApprovedRegion(t, store)
+	proposal, err := store.RecordHashRegionProposal("#visitor-region", "#parent-region", proposalNote, proposalGeometry, "key-corrected-private")
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrected, err := store.ReviseHashRegionProposal(proposal.ProposalID, proposal.Revision, "#visitor-region", "#parent-region", "private correction", correctedGeometry, 7, "admin-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApproveHashRegionProposal(proposal.ProposalID, corrected.Revision, 7, "admin-one"); err != nil {
+		t.Fatal(err)
+	}
+	want := HashRegionDefinition{Name: "#visitor-region", ParentName: "#parent-region", GeometryJSON: correctedGeometry}
+	if got := definitionNamed(t, store, "#visitor-region"); got != want {
+		t.Fatalf("approved corrected definition = %#v, want %#v", got, want)
+	}
+	revisions, err := store.ListHashRegionProposalRevisions(proposal.ProposalID)
+	if err != nil || len(revisions) != 2 || revisions[0].Note != proposalNote || revisions[1].Note != "private correction" {
+		t.Fatalf("private revision history = %+v, err = %v", revisions, err)
 	}
 }
 

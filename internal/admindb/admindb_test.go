@@ -585,7 +585,7 @@ func TestCommitHashRegionDefinitionsRejectsConcurrentPublish(t *testing.T) {
 	// what makes the old save conflict instead of erasing the new region.
 	approved := []HashRegionDefinition{
 		{Name: "#coast", Description: "orientation"},
-		{Name: "#new bay", ParentName: "#coast", Description: "visitor note"},
+		{Name: "#new bay", ParentName: "#coast"},
 	}
 	if err := s.ReplaceHashRegionDefinitions(approved); err != nil {
 		t.Fatal(err)
@@ -610,7 +610,7 @@ func TestCommitHashRegionDefinitionsRejectsConcurrentPublish(t *testing.T) {
 	}
 	corrected := []HashRegionDefinition{
 		{Name: "#coast", Description: "edited description"},
-		{Name: "#new bay", ParentName: "#coast", Description: "visitor note"},
+		{Name: "#new bay", ParentName: "#coast"},
 	}
 	if err := s.CommitHashRegionDefinitions(corrected, freshToken); err != nil {
 		t.Fatalf("fresh commit failed: %v", err)
@@ -745,7 +745,7 @@ func TestCommitHashRegionDefinitionsRejectsSaveStaleAgainstApproval(t *testing.T
 	}
 	corrected := []HashRegionDefinition{
 		{Name: "#coast", Description: "orientation"},
-		{Name: "#harbor point", Description: "visitor note"},
+		{Name: "#harbor point"},
 	}
 	if err := s.CommitHashRegionDefinitions(corrected, freshToken); err != nil {
 		t.Fatalf("save from post-approval token failed: %v", err)

@@ -535,7 +535,7 @@ async function runPrivacyTest(page) {
   const form = page.locator('#propose-form');
   const warning = form.getByText(/do not include personal information or secrets/i);
   assert.ok(await warning.isVisible(), 'warning is visible without a successful preview');
-  assert.match(await warning.textContent(), /administrators can see your note.*pending.*if approved.*public region description/i);
+  assert.match(await warning.textContent(), /note is visible to administrators only.*not published with approval/i);
   for (const field of ['#propose-name', '#propose-note', '#propose-paste', '#propose-file']) {
     const descriptions = await form.locator(field).evaluate(el => (el.getAttribute('aria-describedby') || '')
       .split(/\s+/).map(id => document.getElementById(id)?.textContent).join(' '));

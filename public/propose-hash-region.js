@@ -698,7 +698,7 @@
             '<section class="propose-form-card" aria-labelledby="propose-form-title">' +
               '<h3 id="propose-form-title">Proposal details</h3>' +
               '<form id="propose-form">' +
-                '<p class="propose-help" id="propose-privacy">Do not include personal information or secrets in the name, note, pasted GeoJSON, or uploaded file. Administrators can see your note while the proposal is pending. If approved, the note can become the public region description.</p>' +
+                '<p class="propose-help" id="propose-privacy">Do not include personal information or secrets in the name, note, pasted GeoJSON, or uploaded file. Your note is visible to administrators only and is not published with approval.</p>' +
                 '<label for="propose-name">Region name</label>' +
                 '<input id="propose-name" name="name" type="text" aria-describedby="propose-privacy" required>' +
                 '<label for="propose-parent">Optional approved parent region</label>' +
