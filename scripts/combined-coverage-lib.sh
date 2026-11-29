@@ -57,17 +57,17 @@ log() {
 
 reconcile_process_group() {
   process_group=$1
-  if /bin/kill -0 -- "-$process_group" 2>/dev/null; then
-    /bin/kill -TERM -- "-$process_group" 2>/dev/null || true
+  if kill -0 "-$process_group" 2>/dev/null; then
+    kill -TERM "-$process_group" 2>/dev/null || true
     cleanup_attempt=0
-    while /bin/kill -0 -- "-$process_group" 2>/dev/null && [ "$cleanup_attempt" -lt 20 ]; do
+    while kill -0 "-$process_group" 2>/dev/null && [ "$cleanup_attempt" -lt 20 ]; do
       sleep 0.1
       cleanup_attempt=$((cleanup_attempt + 1))
     done
-    if /bin/kill -0 -- "-$process_group" 2>/dev/null; then
-      /bin/kill -KILL -- "-$process_group" 2>/dev/null || true
+    if kill -0 "-$process_group" 2>/dev/null; then
+      kill -KILL "-$process_group" 2>/dev/null || true
       cleanup_attempt=0
-      while /bin/kill -0 -- "-$process_group" 2>/dev/null && [ "$cleanup_attempt" -lt 20 ]; do
+      while kill -0 "-$process_group" 2>/dev/null && [ "$cleanup_attempt" -lt 20 ]; do
         sleep 0.1
         cleanup_attempt=$((cleanup_attempt + 1))
       done
@@ -137,14 +137,14 @@ cleanup() {
   status=$?
   trap - EXIT HUP INT TERM
   if [ -n "${ACTIVE_PID:-}" ]; then
-    /bin/kill -TERM -- "-$ACTIVE_PID" 2>/dev/null || kill "$ACTIVE_PID" 2>/dev/null || true
+    kill -TERM "-$ACTIVE_PID" 2>/dev/null || kill "$ACTIVE_PID" 2>/dev/null || true
     cleanup_attempt=0
-    while /bin/kill -0 -- "-$ACTIVE_PID" 2>/dev/null && [ "$cleanup_attempt" -lt 20 ]; do
+    while kill -0 "-$ACTIVE_PID" 2>/dev/null && [ "$cleanup_attempt" -lt 20 ]; do
       sleep 0.1
       cleanup_attempt=$((cleanup_attempt + 1))
     done
-    if /bin/kill -0 -- "-$ACTIVE_PID" 2>/dev/null; then
-      /bin/kill -KILL -- "-$ACTIVE_PID" 2>/dev/null || true
+    if kill -0 "-$ACTIVE_PID" 2>/dev/null; then
+      kill -KILL "-$ACTIVE_PID" 2>/dev/null || true
     fi
     wait "$ACTIVE_PID" 2>/dev/null || true
     ACTIVE_PID=
