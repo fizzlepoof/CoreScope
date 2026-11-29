@@ -60,3 +60,27 @@ html[data-theme="dark"] {
 .region-proposal-form button { grid-column: 1 / -1; justify-self: start; }
 #region-proposal-preview-status, #region-proposal-confirmation { min-height: 1.5em; margin: 8px 0 0; }
 .region-proposal-confirmation { color: var(--success); }
+
+/* Dedicated propose-hash-region page */
+.propose-page { padding: 20px; height: 100%; overflow: auto; }
+.propose-header { max-width: 1100px; margin: 0 auto 16px; }
+.propose-header h2 { margin: 0 0 6px; }
+.propose-header p { color: var(--text-muted); margin: 0; }
+.propose-layout { display: grid; grid-template-columns: minmax(320px, 1fr) minmax(300px, 1.25fr); gap: 16px; max-width: 1100px; margin: 0 auto; }
+.propose-form-card, .propose-map-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 16px; min-width: 0; }
+.propose-form-card h3, .propose-map-card h3 { margin: 0 0 8px; }
+.propose-help { margin: 6px 0 10px; color: var(--text-muted); font-size: 12px; line-height: 1.45; }
+#propose-form { display: grid; gap: 8px; }
+#propose-form label { font-size: 13px; font-weight: 600; color: var(--text); }
+#propose-form input, #propose-form select, #propose-form textarea { width: 100%; min-width: 0; padding: 7px 8px; color: var(--text); background: var(--surface-1); border: 1px solid var(--border); border-radius: 5px; font-family: inherit; }
+#propose-form textarea { min-height: 3.2em; }
+#propose-form button { justify-self: start; }
+.propose-status { min-height: 1.5em; margin: 8px 0 0; color: var(--text-muted); }
+.propose-confirmation { color: var(--success); }
+#propose-map { height: 430px; border: 1px solid var(--border); border-radius: 6px; }
+@media (max-width: 800px) {
+  .propose-layout { grid-template-columns: 1fr; }
+  #propose-map { height: 320px; }
+  .propose-page { padding: 12px; }
+  .propose-form-card, .propose-map-card { padding: 12px; }
+}

@@ -5,6 +5,7 @@ const assert = require('assert');
 const fs = require('fs');
 const { fromRepositoryRoot } = require('../helpers/repository-root');
 
+const proposeJS = fs.readFileSync(fromRepositoryRoot('public/propose-hash-region.js'), 'utf8');
 const scopeJS = fs.readFileSync(fromRepositoryRoot('public/region-scope.js'), 'utf8');
 const regionsJS = fs.readFileSync(fromRepositoryRoot('public/regions.js'), 'utf8');
 const indexHTML = fs.readFileSync(fromRepositoryRoot('public/index.html'), 'utf8');
@@ -107,39 +108,43 @@ assert.match(proposal.visitorSubmissionError(500, 'failed to record proposal'), 
 
 const proposalSource = fs.readFileSync(fromRepositoryRoot('public/region-scope-proposals.js'), 'utf8');
 
-assert.match(scopeJS, /id="region-proposal-form"/, 'helper page carries the public proposal form');
-assert.match(scopeJS, /id="region-proposal-name"/, 'form carries an accessible name field');
-assert.match(scopeJS, /id="region-proposal-parent"/, 'form carries an optional approved-parent selector');
-assert.match(scopeJS, /id="region-proposal-note"/, 'form carries the optional explanatory note field');
-assert.match(scopeJS, /id="region-proposal-paste"/, 'form accepts pasted GeoJSON');
-assert.match(scopeJS, /id="region-proposal-file"/, 'form accepts an uploaded GeoJSON file');
-assert.match(scopeJS, /FileReader[\s\S]{0,400}readAsText/, 'uploaded file text is read client-side and fed to the shared parser');
-assert.match(scopeJS, /buildProposalCandidate\(/, 'upload and paste share one candidate builder');
-assert.match(scopeJS, /id="region-proposal-preview-status" role="status"/, 'preview status is announced to assistive tech');
-assert.match(scopeJS, /id="region-proposal-confirmation"/, 'submission confirmation is a dedicated live region');
-assert.match(scopeJS, /id="region-proposal-submit"/, 'submission is an explicit confirmation control');
-assert.match(scopeJS, /Propose a hash region/, 'the tool names itself as a hash-region proposal form');
-assert.match(scopeJS, /approval is pending/, 'the form states approval is pending before and after submission');
-assert.match(scopeJS, /RegionProposalHelpers\.submissionPayload\(/, 'page submits through the shared payload builder');
-assert.match(scopeJS, /fetch\(RegionProposalHelpers\.proposalSubmissionEndpoint/, 'page posts to the public proposal endpoint only');
-assert.match(scopeJS, /method:\s*'POST'/, 'submission is a POST');
-assert.match(scopeJS, /['"]?Content-Type['"]?:\s*'application\/json'/, 'submission body is JSON');
-assert.match(scopeJS, /proposalCandidateLayer/, 'candidate boundary renders on its own preview layer');
-assert.match(scopeJS, /L\.geoJSON\(candidateGeometry/, 'the exact parsed candidate geometry is previewed on the map');
-assert.match(scopeJS, /showBoundaries\(\)[\s\S]{0,200}proposalCandidateLayer|proposalCandidateLayer[\s\S]{0,400}showBoundaries\(\)/, 'existing approved boundaries stay visible for orientation');
+assert.match(proposeJS, /id="propose-form"/, 'dedicated page carries the public proposal form');
+assert.match(proposeJS, /id="propose-name"/, 'form carries an accessible name field');
+assert.match(proposeJS, /id="propose-parent"/, 'form carries an optional approved-parent selector');
+assert.match(proposeJS, /id="propose-note"/, 'form carries the optional explanatory note field');
+assert.match(proposeJS, /id="propose-paste"/, 'form accepts pasted GeoJSON');
+assert.match(proposeJS, /id="propose-file"/, 'form accepts an uploaded GeoJSON file');
+assert.match(proposeJS, /FileReader[\s\S]{0,400}readAsText/, 'uploaded file text is read client-side and fed to the shared parser');
+assert.match(proposeJS, /buildProposalCandidate\(/, 'upload and paste share one candidate builder');
+assert.match(proposeJS, /id="propose-status" role="status"/, 'preview status is announced to assistive tech');
+assert.match(proposeJS, /id="propose-confirmation"/, 'submission confirmation is a dedicated live region');
+assert.match(proposeJS, /id="propose-submit"/, 'submission is an explicit confirmation control');
+assert.match(proposeJS, /id="propose-submit"\s+disabled/, 'submit button starts disabled before any preview');
+assert.match(proposeJS, /Preview proposal/, 'review button uses approved copy');
+assert.match(proposeJS, /Submit for review/, 'submit button uses approved copy');
+assert.match(proposeJS, /Submitted for review\. It won\\'t appear on the map until approved/, 'post-success confirmation uses approved copy');
+assert.match(proposeJS, /Propose a Hash Region/, 'the tool names itself as a hash-region proposal form');
+assert.match(proposeJS, /approval is pending/, 'the form states approval is pending before and after submission');
+assert.match(proposeJS, /RegionProposalHelpers\.submissionPayload\(/, 'page submits through the shared payload builder');
+assert.match(proposeJS, /fetch\(RegionProposalHelpers\.proposalSubmissionEndpoint/, 'page posts to the public proposal endpoint only');
+assert.match(proposeJS, /method:\s*'POST'/, 'submission is a POST');
+assert.match(proposeJS, /['"]?Content-Type['"]?:\s*'application\/json'/, 'submission body is JSON');
+assert.match(proposeJS, /proposalCandidateLayer/, 'candidate boundary renders on its own preview layer');
+assert.match(proposeJS, /L\.geoJSON\(candidateGeometry/, 'the exact parsed candidate geometry is previewed on the map');
+assert.match(proposeJS, /showBoundaries\(\)[\s\S]{0,200}proposalCandidateLayer|proposalCandidateLayer[\s\S]{0,400}showBoundaries\(\)/, 'existing approved boundaries stay visible for orientation');
 
 assert.match(proposalSource, /crypto\.getRandomValues/, 'the opaque submission key uses the browser CSPRNG when available');
-assert.match(scopeJS, /catch \(error\) \{[\s\S]{0,120}Submission refused[\s\S]{0,120}return;/, 'a payload-cap refusal stops before the fetch');
+assert.match(proposeJS, /catch \(error\) \{[\s\S]{0,120}Submission refused[\s\S]{0,120}return;/, 'a payload-cap refusal stops before the fetch');
 assert.doesNotMatch(proposalSource, /localStorage|sessionStorage|navigator\.userAgent|document\.cookie|referrer|fingerprint|ipAddress/i, 'proposal builder stores no visitor identity');
-assert.doesNotMatch(scopeJS, /\/api\/admin\/proposal/, 'the public form never calls the admin moderation surface');
+assert.doesNotMatch(proposeJS, /\/api\/admin\/proposal/, 'the public form never calls the admin moderation surface');
 assert.doesNotMatch(proposalSource, /csrf|adminSessionCookie|adminFromContext/i, 'a visitor submission cannot inherit admin privileges');
-assert.doesNotMatch(scopeJS, /FormData|multipart/i, 'upload text is parsed client-side, not proxied as a raw upload');
+assert.doesNotMatch(proposeJS, /FormData|multipart/i, 'upload text is parsed client-side, not proxied as a raw upload');
 
 assert.match(indexHTML, /region-scope-proposals\.js\?v=__BUST__/, 'proposal module is loaded with an automatic cache buster');
 assert.match(scopeCSS, /--region-scope-proposal-color:/, 'candidate preview colour is a theme CSS variable');
 assert.match(scopeCSS, /var\(--region-scope-proposal-color/, 'candidate preview styling resolves through the theme variable');
 assert.match(scopeCSS, /\.region-proposal-form/, 'proposal form has dedicated styles');
-assert.match(regionsJS, /href="#\/tools\/region-scope"/, 'public Regions page links the proposal form under Tools');
+assert.match(regionsJS, /href="#\/tools\/propose-hash-region"/, 'public Regions page links the proposal form under Tools');
 assert.match(regionsJS, /Propose a hash region/, 'Regions page link names the proposal affordance');
 
 assert.ok(testManifest.tests.some(function (test) {

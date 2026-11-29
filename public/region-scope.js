@@ -32,6 +32,7 @@
   var proposalLatestRequestId = 0;
   var proposalLiveSubmissionSnapshot = '';
   var proposalUploadReadSeq = 0;
+  var proposalLinkEl = null;
 
   // Helper-only keys: never consume the shared overlay's `regions` parameter.
   // Read a bounded hash before parsing; only saved definitions may reach commands.
@@ -777,17 +778,7 @@
               '<p id="region-scope-warning" class="region-scope-warning"></p>' +
             '<section class="region-scope-card region-proposal-card" aria-labelledby="region-proposal-title"><h3 id="region-proposal-title">Propose a hash region</h3>' +
             '<p class="region-scope-help">Anyone can propose a NEW named hash region by uploading a GeoJSON file or pasting GeoJSON. The preview draws the exact parsed candidate against the existing approved boundaries, and lists the name, parent and note the record will keep. approval is pending: the proposal becomes a published hash region only after an administrator approves it, and visitors cannot see pending proposals.</p>' +
-            '<form id="region-proposal-form" class="region-proposal-form">' +
-            '<label for="region-proposal-name">Region name</label><input id="region-proposal-name" name="name" type="text" required>' +
-            '<label for="region-proposal-parent">Optional approved parent region</label><select id="region-proposal-parent"><option value="">No parent</option></select>' +
-            '<label for="region-proposal-note">Optional note (max 2000 characters)</label><textarea id="region-proposal-note" name="note" rows="3"></textarea>' +
-            '<label for="region-proposal-paste">Paste GeoJSON</label><textarea id="region-proposal-paste" name="paste" rows="4" spellcheck="false"></textarea>' +
-            '<label for="region-proposal-file">Or choose a GeoJSON file</label><input id="region-proposal-file" name="file" type="file" accept=".json,.geojson,application/json">' +
-            '<button type="button" class="btn-secondary" id="region-proposal-review">Check proposal</button>' +
-            '<button type="button" class="btn-secondary" id="region-proposal-submit">Submit proposal</button>' +
-            '</form>' +
-            '<p id="region-proposal-preview-status" role="status" aria-live="polite" class="region-scope-status">Preview shows the parsed candidate: confirm the name, parent and shape before submitting.</p>' +
-            '<p id="region-proposal-confirmation" role="status" aria-live="polite" class="region-scope-status"></p></section>' +
+            '<p class="region-proposal-link"><a id="region-proposal-link" href="#/tools/propose-hash-region">Propose a region</a> — opens a dedicated page with form and map preview.</p>' +
             '</section>' +
           '</div>' +
         '</section>';
@@ -799,15 +790,7 @@
       element('region-scope-home').addEventListener('change', changeChoice);
       element('region-scope-default').addEventListener('change', changeChoice);
       element('region-scope-list').addEventListener('scroll', updateListAffordance);
-      wireProposalFileInput();
-      ['region-proposal-name', 'region-proposal-parent', 'region-proposal-note', 'region-proposal-paste'].forEach(function (id) {
-        var field = element(id);
-        if (!field) return;
-        field.addEventListener('input', invalidateReviewedProposal);
-        field.addEventListener('change', invalidateReviewedProposal);
-      });
-      element('region-proposal-review').addEventListener('click', function () { reviewProposal(); });
-      element('region-proposal-submit').addEventListener('click', function () { submitProposal(); });
+      proposalLinkEl = element('region-proposal-link');
       listResizeHandler = updateListAffordance;
       window.addEventListener('resize', listResizeHandler);
       themeColorHandler = refreshThemeColors;
@@ -828,6 +811,7 @@
       if (map) { map.remove(); map = null; }
       marker = null; boundaryLayer = null; proposalCandidateLayer = null; rowByName.clear(); colorByName.clear();
       proposalUploadText = ''; proposalFormSessionKey = ''; proposalFormSessionKeyCandidate = '';
+      proposalLinkEl = null;
     },
   });
 })();

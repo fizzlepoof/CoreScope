@@ -3,7 +3,7 @@
 
 // PRO-1427 finding 2 behavioral RED: preview/confirmation invalidation and
 // async lifecycle ownership for the public proposal surface. This drives the
-// REAL registered page module (public/region-scope.js) inside a vm sandbox
+// REAL registered page module (public/propose-hash-region.js) inside a vm sandbox
 // with a mock DOM, mock fetch and controllable FileReader — no source regex.
 
 const assert = require('assert');
@@ -24,17 +24,17 @@ async function test(name, fn) {
 
 function serializeForm(dom) {
   return JSON.stringify({
-    name: dom.get('region-proposal-name').value,
-    parent: dom.get('region-proposal-parent').value,
-    note: dom.get('region-proposal-note').value,
-    text: String(dom.get('region-proposal-paste').value || ''),
+    name: dom.get('propose-name').value,
+    parent: dom.get('propose-parent').value,
+    note: dom.get('propose-note').value,
+    text: String(dom.get('propose-paste').value || ''),
   });
 }
 
 async function captureReviewed(sb) {
   if (sb.ctx.__proposalPosts.length === 0) sb.seedApproved([]);
   await flush(); // let loadDefinitions resolve and any pending review POST settle
-  sb.click('region-proposal-review');
+  sb.click('propose-review');
   sb.__reviewedSnapshot = serializeForm(sb.dom);
 }
 
@@ -294,10 +294,10 @@ function buildSandbox() {
   vm.runInContext(proposalSource, ctx);
   assert.ok(ctx.RegionProposalHelpers, 'RegionProposalHelpers must load in the sandbox');
 
-  var pageSource = fs.readFileSync(fromRepositoryRoot('public/region-scope.js'), 'utf8');
+  var pageSource = fs.readFileSync(fromRepositoryRoot('public/propose-hash-region.js'), 'utf8');
   vm.runInContext(pageSource, ctx);
-  assert.strictEqual(ctx.__pages.length, 1, 'region-scope module registers exactly one page');
-  assert.strictEqual(ctx.__pages[0][0], 'region-scope', 'page route is region-scope');
+  assert.strictEqual(ctx.__pages.length, 1, 'propose-hash-region module registers exactly one page');
+  assert.strictEqual(ctx.__pages[0][0], 'tools-propose-hash-region', 'page route is tools-propose-hash-region');
 
   var sandbox = {
     ctx: ctx,
@@ -328,8 +328,8 @@ function buildSandbox() {
     destroy: function () { sandbox.page.destroy(); },
     click: function (id) { dispatchEvent(dom.get(id), 'click'); },
     change: function (id) { dispatchEvent(dom.get(id), 'change'); },
-    status: function () { return dom.get('region-proposal-preview-status').textContent; },
-    confirmation: function () { return dom.get('region-proposal-confirmation').textContent; },
+    status: function () { return dom.get('propose-status').textContent; },
+    confirmation: function () { return dom.get('propose-confirmation').textContent; },
   };
   return sandbox;
 }
@@ -372,19 +372,19 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     var sb = buildSandbox();
     installReader(sb.ctx, 'fast');
     sb.init();
-    sb.dom.get('region-proposal-paste').value = POLY_A;
-    sb.dom.get('region-proposal-name').value = 'first bay';
+    sb.dom.get('propose-paste').value = POLY_A;
+    sb.dom.get('propose-name').value = 'first bay';
     await captureReviewed(sb);
     assert.match(sb.status(), /#first bay/, 'review shows the reviewed candidate name');
     // Visitor edits the name AFTER reviewing via a REAL change event. Submit
     // must not silently review a different candidate and post it without an
     // explicit re-check, and the displayed preview/confirmation must clear.
-    visitorEdit(sb, 'region-proposal-name', 'edited after review');
+    visitorEdit(sb, 'propose-name', 'edited after review');
     assert.strictEqual(activePreviewGeometry(sb.ctx), null,
       'a real name edit must immediately remove the displayed preview geometry');
     assert.match(sb.status(), /changed since it was checked|Review it again/i,
       'a real edit must immediately tell the visitor the reviewed candidate went stale');
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     assert.strictEqual(sb.ctx.__proposalPosts.length, 0,
       'submitting an un-reviewed (edited-after-review) candidate must POST nothing: ' + sb.ctx.__proposalPosts.length);
     assert.match(sb.status(), /check the proposal again|reviewed proposal is stale|review it again/i,
@@ -396,17 +396,17 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     var sb = buildSandbox();
     installReader(sb.ctx, 'fast');
     sb.init();
-    sb.dom.get('region-proposal-paste').value = POLY_A;
-    sb.dom.get('region-proposal-name').value = 'first bay';
+    sb.dom.get('propose-paste').value = POLY_A;
+    sb.dom.get('propose-name').value = 'first bay';
     await captureReviewed(sb);
-    visitorEdit(sb, 'region-proposal-note', 'added after review');
-    sb.click('region-proposal-submit');
+    visitorEdit(sb, 'propose-note', 'added after review');
+    sb.click('propose-submit');
     assert.strictEqual(sb.ctx.__proposalPosts.length, 0,
       'a note edited after review must also require an explicit re-check before POST');
     // Re-check now locks the new note in, and submit posts exactly it.
     var firstPost = sb.armPost();
     await captureReviewed(sb);
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(0, firstPost);
     assert.strictEqual(sb.ctx.__proposalPosts.length, 1, 're-checked candidate submits exactly once');
     var body = JSON.parse(sb.ctx.__proposalPosts[0].options.body);
@@ -425,24 +425,24 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     installReader(sb.ctx, 'slow');
     sb.init();
     // Start a slow upload whose text carries POLY_B geometry.
-    var chooser = sb.dom.get('region-proposal-file');
+    var chooser = sb.dom.get('propose-file');
     // The upload carries a marker property that must never reach the candidate.
     var staleUploadText = JSON.stringify(Object.assign(JSON.parse(POLY_B), { markerProperty: 'stale-upload-wins' }));
     chooser.files = [{ name: 'old.geojson', content: staleUploadText, slowContent: staleUploadText }];
-    sb.change('region-proposal-file');
+    sb.change('propose-file');
     // While the read is pending, the visitor pastes a newer candidate.
-    sb.dom.get('region-proposal-paste').value = POLY_A;
+    sb.dom.get('propose-paste').value = POLY_A;
     await flush(); await flush(); await flush();
-    assert.strictEqual(sb.dom.get('region-proposal-paste').value, POLY_A,
+    assert.strictEqual(sb.dom.get('propose-paste').value, POLY_A,
       'a superseded upload completion must not clear or replace the newer pasted GeoJSON');
-    sb.dom.get('region-proposal-name').value = 'paste wins';
+    sb.dom.get('propose-name').value = 'paste wins';
     var firstPost = sb.armPost();
     await captureReviewed(sb);
     assert.doesNotMatch(sb.status(), /Cannot preview/, 'newer paste previews cleanly');
     assert.deepStrictEqual(normalizedGeometry(activePreviewGeometry(sb.ctx)), normalizedGeometry(JSON.parse(POLY_A)),
       'the ACTIVE displayed preview is the newer paste, not the stale upload text');
     // The strongest ownership proof: whatever submit posts must equal the newer paste.
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(0, firstPost);
     assert.strictEqual(sb.ctx.__proposalPosts.length, 1, 'reviewed candidate submits once after the stale read settled');
     var posted = JSON.parse(sb.ctx.__proposalPosts[0].options.body);
@@ -460,10 +460,10 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     installReader(sb.ctx, 'fast');
     sb.init();
     var firstPost = sb.armPost();
-    sb.dom.get('region-proposal-paste').value = POLY_A;
-    sb.dom.get('region-proposal-name').value = 'first bay';
+    sb.dom.get('propose-paste').value = POLY_A;
+    sb.dom.get('propose-name').value = 'first bay';
     await captureReviewed(sb);
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(0, firstPost);
     assert.strictEqual(sb.ctx.__proposalPosts.length, 1, 'reviewed candidate submits once');
     // Visitor navigates away (SPA destroy + remount) while the POST is in flight.
@@ -473,7 +473,7 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
       return { proposalId: 99, proposalName: '#ghost', revision: 1, status: 'pending' };
     } });
     await flush(); await flush();
-    assert.strictEqual(sb.dom.get('region-proposal-confirmation').textContent, '',
+    assert.strictEqual(sb.dom.get('propose-confirmation').textContent, '',
       'a stale completion after navigation/remount must not write a confirmation into the new page instance');
     assertNoHarnessErrors(sb);
   });
@@ -485,10 +485,10 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     // Arm the FIRST submission before dispatch so its completion is real and
     // controllable — an unarmed POST would be a harness error.
     var firstPost = sb.armPost();
-    sb.dom.get('region-proposal-paste').value = POLY_A;
-    sb.dom.get('region-proposal-name').value = 'first bay';
+    sb.dom.get('propose-paste').value = POLY_A;
+    sb.dom.get('propose-name').value = 'first bay';
     await captureReviewed(sb);
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(0, firstPost);
     assert.strictEqual(sb.ctx.__proposalPosts.length, 1, 'reviewed candidate submits once');
     var firstBody = JSON.parse(sb.ctx.__proposalPosts[0].options.body);
@@ -496,7 +496,7 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     // edits to a NEW candidate with a REAL change event and re-checks. The old
     // request must lose UI ownership even though no second request dispatched.
     var secondPost = sb.armPost();
-    visitorEdit(sb, 'region-proposal-name', 'second bay');
+    visitorEdit(sb, 'propose-name', 'second bay');
     await captureReviewed(sb);
     firstPost.resolve({ ok: true, status: 200, json: async function () {
       return { proposalId: 7, proposalName: '#first-bay', revision: 1, status: 'pending' };
@@ -504,12 +504,12 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     await flush(); await flush();
     // The old acknowledgement must not appear as the CURRENT candidate's
     // confirmation at all — not even appended to the pending baseline.
-    var conf = sb.dom.get('region-proposal-confirmation').textContent;
+    var conf = sb.dom.get('propose-confirmation').textContent;
     assert.ok(!/#first-bay/.test(conf),
       'a superseded same-mount success must not write its acknowledgement into the current page state: ' + conf);
     // Submitting the locked newer candidate still posts exactly once with a
     // working key, and its own completion confirms it.
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(1, secondPost);
     assert.strictEqual(sb.ctx.__proposalPosts.length, 2, 'the newer candidate still submits once after a superseded completion arrived');
     var body = JSON.parse(sb.ctx.__proposalPosts[1].options.body);
@@ -525,7 +525,7 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     } });
     await flush(); await flush();
     assert.match(sb.confirmation(), /#second bay/, 'the owning completion confirms the current candidate');
-    conf = sb.dom.get('region-proposal-confirmation').textContent;
+    conf = sb.dom.get('propose-confirmation').textContent;
     assert.ok(!/#first-bay/.test(conf), 'the superseded acknowledgement never appears as current: ' + conf);
     assertNoHarnessErrors(sb);
   });
@@ -536,14 +536,14 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     sb.init();
     // Arm the first submission before dispatch so its completion is real.
     var firstPost = sb.armPost();
-    sb.dom.get('region-proposal-paste').value = POLY_A;
-    sb.dom.get('region-proposal-name').value = 'first bay';
+    sb.dom.get('propose-paste').value = POLY_A;
+    sb.dom.get('propose-name').value = 'first bay';
     await captureReviewed(sb);
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(0, firstPost);
     // Same mount, no navigation: a new candidate review becomes current.
-    visitorEdit(sb, 'region-proposal-paste', POLY_B);
-    visitorEdit(sb, 'region-proposal-name', 'second bay');
+    visitorEdit(sb, 'propose-paste', POLY_B);
+    visitorEdit(sb, 'propose-name', 'second bay');
     await captureReviewed(sb);
     var statusBefore = sb.status();
     firstPost.resolve({ ok: false, status: 413, json: async function () { return { error: 'too many' }; } });
@@ -554,7 +554,7 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
       'a superseded failed completion must not rewrite the current review status');
     // Re-submitting the current candidate must still work with its key.
     var secondPost = sb.armPost();
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(1, secondPost);
     assert.strictEqual(sb.ctx.__proposalPosts.length, 2,
       'the current reviewed candidate still submits after a superseded failure: ' + sb.ctx.__proposalPosts.length);
@@ -573,12 +573,12 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     installReader(sb.ctx, 'fast');
     sb.init();
     var firstPost = sb.armPost();
-    sb.dom.get('region-proposal-paste').value = POLY_A;
-    sb.dom.get('region-proposal-name').value = 'first bay';
+    sb.dom.get('propose-paste').value = POLY_A;
+    sb.dom.get('propose-name').value = 'first bay';
     await captureReviewed(sb);
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(0, firstPost);
-    visitorEdit(sb, 'region-proposal-name', 'second bay');
+    visitorEdit(sb, 'propose-name', 'second bay');
     await captureReviewed(sb);
     var statusBefore = sb.status();
     firstPost.reject(new Error('network down'));
@@ -586,7 +586,7 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     assert.strictEqual(sb.status(), statusBefore,
       'a superseded network rejection must not rewrite the current review status');
     var secondPost = sb.armPost();
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(1, secondPost);
     assert.strictEqual(sb.ctx.__proposalPosts.length, 2,
       'the current reviewed candidate still submits after a superseded rejection: ' + sb.ctx.__proposalPosts.length);
@@ -603,17 +603,17 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     installReader(sb.ctx, 'fast');
     sb.init();
     var firstPost = sb.armPost();
-    sb.dom.get('region-proposal-paste').value = POLY_A;
-    sb.dom.get('region-proposal-name').value = 'first bay';
+    sb.dom.get('propose-paste').value = POLY_A;
+    sb.dom.get('propose-name').value = 'first bay';
     await captureReviewed(sb);
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(0, firstPost);
     // Visitor re-checks a changed candidate and submits again while the first
     // request is still in flight: both requests are outstanding at once.
-    visitorEdit(sb, 'region-proposal-name', 'second bay');
+    visitorEdit(sb, 'propose-name', 'second bay');
     var secondPost = sb.armPost();
     await captureReviewed(sb);
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(1, secondPost);
     assert.strictEqual(sb.ctx.__proposalPosts.length, 2, 'the newer reviewed candidate submits a second request');
     // Resolve them out of order: the LATER request completes first.
@@ -627,7 +627,7 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     } });
     await flush(); await flush();
     assert.match(sb.confirmation(), /#second bay/, 'the earlier superseded completion must not overwrite the newer confirmation');
-    var conf = sb.dom.get('region-proposal-confirmation').textContent;
+    var conf = sb.dom.get('propose-confirmation').textContent;
     assert.ok(!/#first-bay/.test(conf), 'the superseded acknowledgement never appears as current: ' + conf);
     assertNoHarnessErrors(sb);
   });
@@ -638,10 +638,10 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     sb.init();
     // Request A: first bay / POLY_A, armed before dispatch, left PENDING.
     var postA = sb.armPost();
-    sb.dom.get('region-proposal-paste').value = POLY_A;
-    sb.dom.get('region-proposal-name').value = 'first bay';
+    sb.dom.get('propose-paste').value = POLY_A;
+    sb.dom.get('propose-name').value = 'first bay';
     await captureReviewed(sb);
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(0, postA);
     var bodyA = JSON.parse(sb.ctx.__proposalPosts[0].options.body);
     assert.strictEqual(bodyA.name, '#first bay', 'request A carries the reviewed A name');
@@ -650,16 +650,16 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     assert.ok(typeof bodyA.submissionKey === 'string' && bodyA.submissionKey.length > 0,
       'request A carries a nonempty submission key');
     // The visitor edits to candidate B and reviews it while A is in flight.
-    visitorEdit(sb, 'region-proposal-paste', POLY_B);
-    visitorEdit(sb, 'region-proposal-name', 'second bay');
-    sb.dom.get('region-proposal-note').value = 'b note';
+    visitorEdit(sb, 'propose-paste', POLY_B);
+    visitorEdit(sb, 'propose-name', 'second bay');
+    sb.dom.get('propose-note').value = 'b note';
     await captureReviewed(sb);
     var previewB = normalizedGeometry(activePreviewGeometry(sb.ctx));
     assert.deepStrictEqual(previewB, normalizedGeometry(JSON.parse(POLY_B)),
       'candidate B owns the active preview before its dispatch');
     // Request B: distinct candidate, armed before dispatch, left PENDING.
     var postB = sb.armPost();
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(1, postB);
     var bodyB = JSON.parse(sb.ctx.__proposalPosts[1].options.body);
     // Capture the pending-B status AFTER B dispatched: dispatching a request
@@ -697,7 +697,7 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     postB.reject(new Error('dropped response'));
     await flush(); await flush();
     var postC = sb.armPost();
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(2, postC);
     assert.strictEqual(sb.ctx.__proposalPosts.length, 3, 'the identical retry dispatches once: ' + sb.ctx.__proposalPosts.length);
     var rawBodyC = sb.ctx.__proposalPosts[2].options.body;
@@ -727,10 +727,10 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     installReader(sb.ctx, 'fast');
     sb.init();
     var firstPost = sb.armPost();
-    sb.dom.get('region-proposal-paste').value = POLY_A;
-    sb.dom.get('region-proposal-name').value = 'first bay';
+    sb.dom.get('propose-paste').value = POLY_A;
+    sb.dom.get('propose-name').value = 'first bay';
     await captureReviewed(sb);
-    sb.click('region-proposal-submit');
+    sb.click('propose-submit');
     sb.assertArmed(0, firstPost);
     assert.strictEqual(sb.ctx.__proposalPosts.length, 1, 'reviewed candidate submits once');
     var body = JSON.parse(sb.ctx.__proposalPosts[0].options.body);
