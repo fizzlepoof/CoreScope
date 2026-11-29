@@ -455,6 +455,43 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     assertNoHarnessErrors(sb);
   });
 
+  [true, false].forEach(function (readStartedBeforeSubmit) {
+    caseOf('a fallback upload ' + (readStartedBeforeSubmit ? 'already reading' : 'started while submitting') + ' preserves pasted proposal confirmation', async function () {
+      var sb = buildSandbox();
+      var reader;
+      sb.ctx.FileReader = function () {
+        reader = this;
+        this.readAsText = function () {};
+      };
+      sb.init();
+      sb.dom.get('propose-paste').value = POLY_A;
+      sb.dom.get('propose-name').value = 'pasted region';
+      function chooseFallback() {
+        sb.dom.get('propose-file').files = [{ name: 'fallback.geojson' }];
+        sb.change('propose-file');
+      }
+      if (readStartedBeforeSubmit) chooseFallback();
+      var post = sb.armPost();
+      await captureReviewed(sb);
+      sb.click('propose-submit');
+      var body = JSON.parse(sb.assertArmed(0, post).options.body);
+      assert.deepStrictEqual(body.geometry, JSON.parse(POLY_A), 'the active paste is posted');
+      if (!readStartedBeforeSubmit) chooseFallback();
+      reader.result = POLY_B;
+      reader.onload();
+      post.resolve({ ok: true, status: 200, json: async function () {
+        return { proposalId: 52, proposalName: '#pasted region', revision: 1, status: 'pending' };
+      } });
+      await flush(); await flush();
+      assert.match(sb.confirmation(), /#pasted region/, 'a fallback file must not suppress the active paste acknowledgement');
+      visitorEdit(sb, 'propose-paste', '');
+      await captureReviewed(sb);
+      assert.deepStrictEqual(normalizedGeometry(activePreviewGeometry(sb.ctx)), JSON.parse(POLY_B),
+        'clearing paste exposes the current uploaded fallback');
+      assertNoHarnessErrors(sb);
+    });
+  });
+
   caseOf('RED: a late response for a superseded submission cannot confirm after remount', async function () {
     var sb = buildSandbox();
     installReader(sb.ctx, 'fast');
