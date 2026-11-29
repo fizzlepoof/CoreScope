@@ -75,6 +75,11 @@ case "$1" in
         *) args+=("$arg") ;;
       esac
     done
+    if [ "$TRUNCATE_SNAPSHOT" = yes ]; then
+      "${args[@]}" > "$FIXTURE/stream"
+      dd if="$FIXTURE/stream" bs=512 count=1 2>/dev/null
+      exit 0
+    fi
     exec "${args[@]}"
     ;;
 esac
@@ -109,6 +114,7 @@ fixture() {
   stop_status=0
   stop_leaves_running=no
   checkpoint=no
+  truncate_snapshot=no
   mkdir -p "$prod" "$root/work"
   printf 'synthetic current packet data\n' > "$prod/meshcore.db"
   printf '{}\n' > "$prod/config.json"
@@ -119,7 +125,7 @@ manage() (
   exec env -i PATH="$scratch/bin:$PATH" HOME="$root" TMPDIR="$scratch" \
     FIXTURE="$root" PROD_DATA_DIR="$prod" CONTAINER_DATA="$container_data" \
     RUNNING="$running" STOP_STATUS="$stop_status" STOP_LEAVES_RUNNING="$stop_leaves_running" \
-    CHECKPOINT_ON_COPY="$checkpoint" \
+    CHECKPOINT_ON_COPY="$checkpoint" TRUNCATE_SNAPSHOT="$truncate_snapshot" \
     REAL_CP="$real_cp" MQTT_BROKER=mqtts://broker.example:8883 \
     bash "$manage_sh" "$@"
 )
@@ -213,6 +219,18 @@ backup_warns_when_admin_is_absent() {
   running=no
   manage backup "$root/archive" > "$root/result" 2>&1 || return 1
   grep -q 'admin.db not found' "$root/result" && [ ! -e "$root/archive/admin.db" ]
+}
+
+backup_rejects_truncated_transfer_before_publishing() {
+  fixture truncated-transfer
+  truncate_snapshot=yes
+  wal_writer || return 1
+  if manage backup "$root/archive" > "$root/result" 2>&1; then
+    echo 'backup published a truncated SQLite stream from a successful Docker command' >&2
+    return 1
+  fi
+  [ ! -e "$root/archive/admin.db" ] && [ ! -e "$root/archive/admin.db.sha256" ] &&
+    ! grep -q 'Backup complete' "$root/result"
 }
 
 packet_archive() {
@@ -347,6 +365,7 @@ run backup_includes_container_only_wal
 run backup_verifies_admin_schema
 run backup_offline_reads_retained_wal
 run backup_warns_when_admin_is_absent
+run backup_rejects_truncated_transfer_before_publishing
 run restore_recovers_verified_history_into_clean_directory
 run restore_does_not_undo_newer_redaction
 run restore_rejects_unverified_legacy_admin_copy
