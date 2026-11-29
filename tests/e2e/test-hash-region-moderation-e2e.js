@@ -58,6 +58,7 @@ async function fixture(run) {
   const gates = new Map();
   const failures = new Map();
   const errors = [];
+  const tileImageRequests = [];
   let queueReads = 0;
   let editorReads = 0;
   let countyReads = 0;
@@ -188,10 +189,13 @@ async function fixture(run) {
       return route.fulfill({ status: 204 }); // no tile, icon or font requests leave the fixture
     });
     const page = await context.newPage();
+    page.on('request', request => {
+      if (request.resourceType() === 'image' && /tile|cartocdn/i.test(request.url())) tileImageRequests.push(request.url());
+    });
     page.on('pageerror', error => errors.push(error.message));
     page.setDefaultTimeout(2500);
     await page.addInitScript(({ api, cdn }) => {
-      window.fixture = { decoded: [], geometry: [], dashed: 0 };
+      window.fixture = { decoded: [], geometry: [], dashed: 0, tileLayerCalls: 0 };
       const originalFetch = window.fetch;
       window.fetch = async (...args) => {
         const response = await originalFetch(...args);
@@ -208,6 +212,11 @@ async function fixture(run) {
       };
       document.addEventListener('load', e => {
         if (e.target.src !== cdn + 'leaflet.js') return;
+        const tileLayer = L.tileLayer;
+        L.tileLayer = function (...args) {
+          window.fixture.tileLayerCalls++;
+          return tileLayer.apply(this, args);
+        };
         const addData = L.GeoJSON.prototype.addData;
         L.GeoJSON.prototype.addData = function (geometry) {
           if (geometry && geometry.coordinates) window.fixture.geometry.push(geometry);
@@ -228,6 +237,10 @@ async function fixture(run) {
     assert.equal(await page.locator('#proposal-review-section').count(), 0, 'Regions does not contain the review queue');
     assert.equal(queueReads, 0, 'Regions does not load moderation data');
     assert.equal(editorReads, 1, 'Regions loads its own editor data');
+    await page.waitForFunction(() => window.fixture.tileLayerCalls > 0);
+    const editorTileLayers = await page.evaluate(() => window.fixture.tileLayerCalls);
+    assert.ok(editorTileLayers > 0, 'Regions editor still creates its configured base tile layer');
+    assert.ok(tileImageRequests.length > 0, 'Regions editor requests its configured tile images');
     const editorReadCount = editorReads;
     const countyReadCount = countyReads;
     const desktopLink = page.getByRole('link', { name: 'Region Proposals', exact: true });
@@ -244,10 +257,26 @@ async function fixture(run) {
     assert.equal(await page.locator('#region-editor-list').count(), 0, 'proposal moderation is independent of editor form nodes');
     assert.equal(editorReads, editorReadCount, 'proposal moderation does not fetch editor data');
     assert.equal(countyReads, countyReadCount, 'proposal moderation does not fetch editor-only county data');
+    const proposalTileLayers = await page.evaluate(() => window.fixture.tileLayerCalls);
+    assert.equal(proposalTileLayers, 0, 'proposal page does not construct a Leaflet tile layer');
+    const proposalTileImageStart = tileImageRequests.length;
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.locator('.proposal-thread-card').first().waitFor();
+    await page.evaluate(() => {
+      document.documentElement.setAttribute('data-theme', 'dark');
+      window.dispatchEvent(new Event('theme-changed'));
+    });
+    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+    await page.waitForTimeout(50);
+    assert.equal(await page.evaluate(() => window.fixture.tileLayerCalls), proposalTileLayers,
+      'proposal startup and theme changes do not invoke Leaflet tileLayer');
+    assert.equal(tileImageRequests.length, proposalTileImageStart, 'proposal page requests no tile images');
     await run({ page, a, b, events, gets, writes, gate: key => holdNext(gates, key), failures,
       queueReads: () => queueReads });
+    assert.equal(await page.evaluate(() => window.fixture.tileLayerCalls), proposalTileLayers,
+      'proposal selection and history navigation never create tile layers');
+    assert.equal(tileImageRequests.length, proposalTileImageStart,
+      'proposal startup, selection, history navigation, and theme changes request no tile images');
     assert.deepEqual(errors, [], 'no browser exceptions or fixture contract failures');
   } finally {
     await context.close();
