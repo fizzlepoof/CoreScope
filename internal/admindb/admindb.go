@@ -190,6 +190,62 @@ func ensureSchema(db *sql.DB) error {
 			geometry_json TEXT NOT NULL DEFAULT '',
 			created_at    TEXT NOT NULL
 		)`,
+		// hash_region_proposals holds one row per proposal THREAD: the current
+		// head candidate a visitor submitted (or an admin corrected last). The
+		// permanent record lives in hash_region_proposal_events below; the head
+		// exists only so the admin queue and the atomic approve path can read
+		// the live candidate without replaying every event. Approved names are
+		// never stored here - approval inserts into hash_regions above, which
+		// is the only table the ingestor's ReadOnlyStore ever reads, so pending
+		// and rejected proposals cannot classify a single packet.
+		//
+		// submission_key_hash is a SHA-256 digest of a client-supplied
+		// idempotency token, never the token itself: it exists to make a
+		// double-clicked submission reuse its existing thread instead of
+		// minting a duplicate, and is not visitor identity. No IP address,
+		// User-Agent, browser fingerprint, or raw upload bytes live here.
+		`CREATE TABLE IF NOT EXISTS hash_region_proposals (
+			id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+			name               TEXT NOT NULL,
+			parent_name        TEXT NOT NULL DEFAULT '',
+			note               TEXT NOT NULL DEFAULT '',
+			geometry_json      TEXT NOT NULL,
+			status             TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+			revision           INTEGER NOT NULL DEFAULT 1,
+			note_redacted      INTEGER NOT NULL DEFAULT 0,
+			submission_key_hash TEXT DEFAULT '',
+			created_at         TEXT NOT NULL,
+			updated_at         TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_hash_region_proposals_status ON hash_region_proposals(status)`,
+		`CREATE INDEX IF NOT EXISTS idx_hash_region_proposals_submission_key ON hash_region_proposals(submission_key_hash)`,
+		// hash_region_proposal_events is APPEND-ONLY: every submission,
+		// comment, correction, decision, reopening and redaction is one row
+		// that is never edited or deleted, so review history stays permanent
+		// with no time-based purge. Snapshot columns freeze the candidate as
+		// that event saw it (original values and every revision), which is
+		// what the admin review queue and the redaction tombstone read.
+		// The note column means one thing per kind: the visitor's submitted
+		// note, an admin comment body, a corrected candidate note, a rejection
+		// reason, or a redaction reason. kind decides, so a single column never
+		// needs two readings at once.
+		`CREATE TABLE IF NOT EXISTS hash_region_proposal_events (
+			id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+			proposal_id        INTEGER NOT NULL REFERENCES hash_region_proposals(id),
+			revision           INTEGER NOT NULL,
+			kind               TEXT NOT NULL CHECK(kind IN ('submitted','comment','revision','approve','reject','reopen','redaction')),
+			actor_type         TEXT NOT NULL CHECK(actor_type IN ('visitor','admin')),
+			actor_id           INTEGER NOT NULL DEFAULT 0,
+			actor_username     TEXT NOT NULL DEFAULT '',
+			note               TEXT NOT NULL DEFAULT '',
+			redacted           INTEGER NOT NULL DEFAULT 0,
+			redaction_target   INTEGER NOT NULL DEFAULT 0,
+			name               TEXT NOT NULL DEFAULT '',
+			parent_name        TEXT NOT NULL DEFAULT '',
+			geometry_json      TEXT NOT NULL DEFAULT '',
+			created_at         TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_hash_region_proposal_events_proposal ON hash_region_proposal_events(proposal_id)`,
 		// regions holds the IATA observer code -> friendly display name
 		// map used by the region filter UI. Distinct from hash_regions
 		// above — same word ("region"), unrelated concept. Only cmd/server
@@ -759,6 +815,999 @@ func (s *ReadOnlyStore) Close() error {
 // ListHashRegions returns every configured hash-region name, alphabetically.
 func (s *ReadOnlyStore) ListHashRegions() ([]string, error) {
 	return listHashRegions(s.db)
+}
+
+// ---------------------------------------------------------------------------
+// Visitor-proposed hash regions (issue PRO-1427 /
+// docs/proposals/public-region-submissions.md). Any public visitor may propose
+// a NEW named hash region by upload or paste; the HTTP boundary (slice 2)
+// validates name/parent/geometry with the canonical hash-region validators and
+// then hands the already-canonical candidate to RecordHashRegionProposal.
+// Nothing in this layer is public and nothing in this layer can classify a
+// packet: the ingestor only ever reads hash_regions, and the ONLY thing that
+// puts a name into hash_regions is ApproveHashRegionProposal, which re-checks
+// the then-current approved set and parent in the same transaction that inserts
+// the definition and appends the approval event.
+//
+// Every proposal mutation appends exactly one hash_region_proposal_events row
+// and never edits or deletes a history row, so decisions, corrections,
+// comments, reopenings and redactions stay permanent and attributable.
+// ---------------------------------------------------------------------------
+
+// HashRegionProposal is the current head of one proposal thread: the live
+// candidate plus its status. Decisions live in the event stream, not here.
+type HashRegionProposal struct {
+	ProposalID   int64
+	Revision     int64
+	ProposalName string
+	ParentName   string
+	Note         string
+	GeometryJSON string
+	Status       string
+	NoteRedacted bool
+	SubmittedAt  time.Time
+	UpdatedAt    time.Time
+}
+
+// ProposalEvent is one append-only row of proposal history: the attributed
+// action itself plus the candidate snapshot as that action saw it, so review
+// can show the original submission, every correction, and every comment.
+type ProposalEvent struct {
+	ProposalEventID      int64
+	ProposalID           int64
+	Revision             int64
+	Kind                 string
+	ActorType            string
+	ActorID              int64
+	ActorLabel           string
+	Note                 string
+	Redacted             bool
+	RedactionTargetID    int64
+	SnapshotName         string
+	SnapshotParentName   string
+	SnapshotGeometryJSON string
+	OccurredAt           time.Time
+}
+
+const (
+	proposalStatusPending  = "pending"
+	proposalStatusApproved = "approved"
+	proposalStatusRejected = "rejected"
+
+	proposalKindSubmitted = "submitted"
+	proposalKindComment   = "comment"
+	proposalKindRevision  = "revision"
+	proposalKindApprove   = "approve"
+	proposalKindReject    = "reject"
+	proposalKindReopen    = "reopen"
+	proposalKindRedaction = "redaction"
+
+	proposalActorVisitor = "visitor"
+	proposalActorAdmin   = "admin"
+)
+
+// Storage-side caps. The HTTP boundary enforces the same limits for
+// request bytes and geometry WORK (slice 2 reuses the canonical validators);
+// repeating the field caps here keeps a hand-built Store call from writing an
+// unbounded free-text value into admin.db, which backup/restore and the admin
+// queue display page both have to stay inside.
+const (
+	proposalMaxNoteRunes      = 2000
+	proposalMaxCommentRunes   = 2000
+	proposalMaxReasonRunes    = 2000
+	proposalMaxGeometryBytes  = 256 * 1024
+	proposalMaxPendingThreads = 200
+	proposalMaxEventsPage     = 200
+	proposalMaxQueuePage      = 200
+)
+
+// ErrProposalMissing is returned for a proposal thread that does not exist.
+var ErrProposalMissing = errors.New("hash region proposal is not present")
+
+// ErrProposalNameTaken is returned when a proposed name is already used by an
+// approved region or by another still-pending proposal. Names that were only
+// ever rejected stay available, so a visitor can retry a rejected name.
+var ErrProposalNameTaken = errors.New("name already used by an approved or pending hash region")
+
+// ErrProposalStaleRevision is the concurrent-edit conflict (HTTP 409 style):
+// the caller's expected revision is no longer the head, so their edit would
+// otherwise silently overwrite another administrator's work.
+var ErrProposalStaleRevision = errors.New("proposal candidate changed concurrently")
+
+// ErrProposalAlreadyDecided refuses a second approve/reject on a thread that
+// already carries a decision, which is what keeps approve-once from inserting
+// a second definition.
+var ErrProposalAlreadyDecided = errors.New("hash region proposal already carries a decision")
+
+// ErrProposalReasonRequired enforces the product rule that a rejection always
+// carries an administrator-written reason in the permanent history.
+var ErrProposalReasonRequired = errors.New("rejection requires an administrator-written reason")
+
+// ErrProposalLimitReached is returned when the pending-proposal capacity is
+// reached; anonymous visitors cannot stack the queue without bound.
+var ErrProposalLimitReached = errors.New("pending hash region proposal capacity reached")
+
+// ErrProposalParentUnapproved is returned at approval time when the selected
+// parent is no longer an approved region (an intervening admin change), so the
+// child is never published against a missing parent.
+var ErrProposalParentUnapproved = errors.New("proposal parent is no longer an approved hash region")
+
+// ErrProposalRedactionTargetMissing is returned when a redaction names a
+// record that is not there (or is already redacted and holds nothing to mask).
+var ErrProposalRedactionTargetMissing = errors.New("redaction target is not present")
+
+// proposalHeadColumns is shared by every head read so the queue, the single
+// thread read, and the atomic approve path all see the same field order.
+const proposalHeadColumns = "id, name, parent_name, note, geometry_json, status, revision, note_redacted, created_at, updated_at"
+
+// proposalEventColumns is shared by every history read.
+const proposalEventColumns = "id, proposal_id, revision, kind, actor_type, actor_id, actor_username, note, redacted, redaction_target, name, parent_name, geometry_json, created_at"
+
+// insertProposalEventTx appends exactly one history row inside the caller's
+// transaction, so a decision and its event are always visible (or absent)
+// together. Rows are appended, never edited: the one exception is
+// RedactHashRegionProposalEvent, which masks content columns on a named row
+// and appends this kind of row to say that it did.
+//
+// snapshot* freeze the candidate as this action saw it, which is how review
+// shows the original submission plus every correction.
+func insertProposalEventTx(
+	tx *sql.Tx,
+	proposalID int64,
+	revision int64,
+	kind string,
+	actorType string,
+	actorID int64,
+	actorLabel string,
+	note string,
+	redactionTargetID int64,
+	snapshotName string,
+	snapshotParentName string,
+	snapshotGeometryJSON string,
+	createdAt string,
+) error {
+	_, err := tx.Exec(
+		"INSERT INTO hash_region_proposal_events (proposal_id, revision, kind, actor_type, actor_id, actor_username, note, redacted, redaction_target, name, parent_name, geometry_json, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+		proposalID,
+		revision,
+		kind,
+		actorType,
+		actorID,
+		actorLabel,
+		note,
+		0,
+		redactionTargetID,
+		snapshotName,
+		snapshotParentName,
+		snapshotGeometryJSON,
+		createdAt,
+	)
+	return err
+}
+
+// decodeProposalHead maps one row of proposalHeadColumns onto the model type.
+// Every head read funnels through here so the queue, the single-thread read,
+// and the atomic approve path cannot drift apart.
+func decodeProposalHead(
+	proposalID int64,
+	proposalName string,
+	parentName string,
+	note string,
+	geometryJSON string,
+	status string,
+	revision int64,
+	redactedFlag int,
+	submittedText string,
+	updatedText string,
+) (HashRegionProposal, error) {
+	if len(geometryJSON) == 0 {
+		return HashRegionProposal{}, fmt.Errorf("proposal %d has no stored geometry", proposalID)
+	}
+	return HashRegionProposal{
+		ProposalID:   proposalID,
+		Revision:     revision,
+		ProposalName: proposalName,
+		ParentName:   parentName,
+		Note:         note,
+		GeometryJSON: geometryJSON,
+		Status:       status,
+		NoteRedacted: redactedFlag != 0,
+		SubmittedAt:  proposalTimestamp(submittedText),
+		UpdatedAt:    proposalTimestamp(updatedText),
+	}, nil
+}
+
+// decodeProposalEvent maps one row of proposalEventColumns onto the model type.
+func decodeProposalEvent(
+	eventID int64,
+	proposalID int64,
+	revision int64,
+	kind string,
+	actorType string,
+	actorID int64,
+	actorLabel string,
+	note string,
+	redactedFlag int,
+	redactionTargetID int64,
+	snapshotName string,
+	snapshotParentName string,
+	snapshotGeometryJSON string,
+	occurredText string,
+) ProposalEvent {
+	return ProposalEvent{
+		ProposalEventID:      eventID,
+		ProposalID:           proposalID,
+		Revision:             revision,
+		Kind:                 kind,
+		ActorType:            actorType,
+		ActorID:              actorID,
+		ActorLabel:           actorLabel,
+		Note:                 note,
+		Redacted:             redactedFlag != 0,
+		RedactionTargetID:    redactionTargetID,
+		SnapshotName:         snapshotName,
+		SnapshotParentName:   snapshotParentName,
+		SnapshotGeometryJSON: snapshotGeometryJSON,
+		OccurredAt:           proposalTimestamp(occurredText),
+	}
+}
+
+// proposalTimestamp converts persisted RFC3339 text back into a time. A
+// corrupt value leaves the zero time rather than failing the read: the rest of
+// the row is still the truth the admin queue needs to show.
+func proposalTimestamp(raw string) time.Time {
+	moment, _ := time.Parse(time.RFC3339, raw)
+	return moment
+}
+
+// proposalNowText is the single timestamp format every proposal write uses.
+func proposalNowText() string {
+	return time.Now().UTC().Format(time.RFC3339)
+}
+
+// proposalNameApprovedTx reports whether name is already taken by an APPROVED
+// region. Name uniqueness is checked against hash_regions (the published set)
+// and separately against pending threads, because the two tables answer
+// different questions and both refusals carry different meanings upstream.
+func proposalNameApprovedTx(tx *sql.Tx, name string) (bool, error) {
+	var count int
+	query := "SELECT COUNT(name) FROM hash_regions WHERE name = ?"
+	if err := tx.QueryRow(query, name).Scan(&count); err != nil {
+		return false, fmt.Errorf("count approved region names: %w", err)
+	}
+	return count > 0, nil
+}
+
+// pendingProposalWithNameTx returns the id of a pending thread already
+// carrying this name (ignoring ignoreID, pass 0 to honour every thread), or
+// 0 when none does. Zero is never a real id: AUTOINCREMENT ids start at 1.
+func pendingProposalWithNameTx(tx *sql.Tx, name string, ignoreID int64) (int64, error) {
+	var found int64
+	query := "SELECT COALESCE(MAX(id), 0) FROM hash_region_proposals WHERE status = 'pending' AND name = ? AND id != ?"
+	if err := tx.QueryRow(query, name, ignoreID).Scan(&found); err != nil {
+		return 0, fmt.Errorf("look up pending proposal name: %w", err)
+	}
+	return found, nil
+}
+
+// pendingProposalWithKeyTx returns the id of the pending thread this hashed
+// submission token already created, or 0 when there is none. It is what makes
+// a double-clicked submit reuse its thread instead of failing on the pending-
+// name rule or minting a duplicate candidate.
+func pendingProposalWithKeyTx(tx *sql.Tx, keyHash string) (int64, error) {
+	var found int64
+	query := "SELECT COALESCE(MAX(id), 0) FROM hash_region_proposals WHERE status = 'pending' AND submission_key_hash = ?"
+	if err := tx.QueryRow(query, keyHash).Scan(&found); err != nil {
+		return 0, fmt.Errorf("look up pending submission token: %w", err)
+	}
+	return found, nil
+}
+
+// countPendingProposalsTx counts pending threads inside a transaction, so the
+// capacity gate and the insert it protects are decided against the same
+// instant of the record.
+func countPendingProposalsTx(tx *sql.Tx) (int64, error) {
+	var count int64
+	if err := tx.QueryRow("SELECT COUNT(id) FROM hash_region_proposals WHERE status = 'pending'").Scan(&count); err != nil {
+		return 0, fmt.Errorf("count pending proposals: %w", err)
+	}
+	return count, nil
+}
+
+// readProposalTx reads one head inside a transaction. Every guarded write
+// starts here so the guard and the write it guards are decided against the
+// same instant of the record.
+func readProposalTx(tx *sql.Tx, proposalID int64) (HashRegionProposal, error) {
+	var (
+		threadID     int64
+		regionName   string
+		parentName   string
+		noteText     string
+		geometryText string
+		statusText   string
+		revision     int64
+		redactedFlag int
+		createdText  string
+		updatedText  string
+	)
+	headSQL := "SELECT " + proposalHeadColumns + " FROM hash_region_proposals WHERE id = ?"
+	scanErr := tx.QueryRow(headSQL, proposalID).Scan(
+		&threadID, &regionName, &parentName, &noteText, &geometryText,
+		&statusText, &revision, &redactedFlag, &createdText, &updatedText,
+	)
+	if scanErr != nil {
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			return HashRegionProposal{}, ErrProposalMissing
+		}
+		return HashRegionProposal{}, fmt.Errorf("read proposal head: %w", scanErr)
+	}
+	return decodeProposalHead(threadID, regionName, parentName, noteText, geometryText, statusText, revision, redactedFlag, createdText, updatedText)
+}
+
+// readProposalDB is the ungarded read for GetHashRegionProposal.
+func readProposalDB(db *sql.DB, proposalID int64) (HashRegionProposal, error) {
+	var (
+		threadID     int64
+		regionName   string
+		parentName   string
+		noteText     string
+		geometryText string
+		statusText   string
+		revision     int64
+		redactedFlag int
+		createdText  string
+		updatedText  string
+	)
+	headSQL := "SELECT " + proposalHeadColumns + " FROM hash_region_proposals WHERE id = ?"
+	scanErr := db.QueryRow(headSQL, proposalID).Scan(
+		&threadID, &regionName, &parentName, &noteText, &geometryText,
+		&statusText, &revision, &redactedFlag, &createdText, &updatedText,
+	)
+	if scanErr != nil {
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			return HashRegionProposal{}, ErrProposalMissing
+		}
+		return HashRegionProposal{}, fmt.Errorf("read proposal head: %w", scanErr)
+	}
+	return decodeProposalHead(threadID, regionName, parentName, noteText, geometryText, statusText, revision, redactedFlag, createdText, updatedText)
+}
+
+// GetHashRegionProposal reads one proposal thread's current head.
+func (s *Store) GetHashRegionProposal(proposalID int64) (HashRegionProposal, error) {
+	return readProposalDB(s.db, proposalID)
+}
+
+// ListPendingHashRegionProposals pages the admin review queue oldest-first.
+// limit is clamped to proposalMaxQueuePage so a queue page cannot be asked to
+// render an unbounded number of candidates.
+func (s *Store) ListPendingHashRegionProposals(limit, offset int64) ([]HashRegionProposal, error) {
+	window := limit
+	if window > proposalMaxQueuePage {
+		window = proposalMaxQueuePage
+	}
+	if window < 0 {
+		window = 0
+	}
+	queueSQL := "SELECT " + proposalHeadColumns + " FROM hash_region_proposals WHERE status = 'pending' ORDER BY id ASC LIMIT ? OFFSET ?"
+	rows, queryErr := s.db.Query(queueSQL, window, offset)
+	if queryErr != nil {
+		return nil, fmt.Errorf("query pending proposals: %w", queryErr)
+	}
+	defer rows.Close()
+	var (
+		threadID     int64
+		regionName   string
+		parentName   string
+		noteText     string
+		geometryText string
+		statusText   string
+		revision     int64
+		redactedFlag int
+		createdText  string
+		updatedText  string
+	)
+	out := make([]HashRegionProposal, 0)
+	for rows.Next() {
+		if err := rows.Scan(&threadID, &regionName, &parentName, &noteText, &geometryText, &statusText, &revision, &redactedFlag, &createdText, &updatedText); err != nil {
+			return nil, fmt.Errorf("scan pending proposal: %w", err)
+		}
+		decoded, decodeErr := decodeProposalHead(threadID, regionName, parentName, noteText, geometryText, statusText, revision, redactedFlag, createdText, updatedText)
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		out = append(out, decoded)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// CountPendingHashRegionProposals backs the pending count the admin hash-
+// region area shows, and the capacity gate RecordHashRegionProposal enforces.
+func (s *Store) CountPendingHashRegionProposals() (int64, error) {
+	var count int64
+	if err := s.db.QueryRow("SELECT COUNT(id) FROM hash_region_proposals WHERE status = 'pending'").Scan(&count); err != nil {
+		return 0, fmt.Errorf("count pending proposals: %w", err)
+	}
+	return count, nil
+}
+
+// CountHashRegionProposals counts every proposal thread regardless of status.
+// It is the durability signal for backup/restore coverage: proposal threads
+// live in their own tables, so replacing the whole set of APPROVED definitions
+// can never drop them, and a restored admin.db keeps the review history.
+func (s *Store) CountHashRegionProposals() (int64, error) {
+	var count int64
+	if err := s.db.QueryRow("SELECT COUNT(id) FROM hash_region_proposals").Scan(&count); err != nil {
+		return 0, fmt.Errorf("count proposal threads: %w", err)
+	}
+	return count, nil
+}
+
+// CountHashRegionProposalEvents counts one thread's history rows, which is
+// what lets a redaction report how much permanent record it preserved.
+func (s *Store) CountHashRegionProposalEvents(proposalID int64) (int64, error) {
+	var count int64
+	if err := s.db.QueryRow("SELECT COUNT(id) FROM hash_region_proposal_events WHERE proposal_id = ?", proposalID).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count proposal events: %w", err)
+	}
+	return count, nil
+}
+
+// ListHashRegionProposalEvents pages one thread's permanent history oldest-
+// first: the submission, every correction, every attributed comment and
+// decision, and every redaction tombstone. limit is clamped to the display
+// page cap the admin area renders.
+func (s *Store) ListHashRegionProposalEvents(proposalID int64, limit, offset int64) ([]ProposalEvent, error) {
+	window := limit
+	if window > proposalMaxEventsPage {
+		window = proposalMaxEventsPage
+	}
+	if window < 0 {
+		window = 0
+	}
+	historySQL := "SELECT " + proposalEventColumns + " FROM hash_region_proposal_events WHERE proposal_id = ? ORDER BY id ASC LIMIT ? OFFSET ?"
+	rows, queryErr := s.db.Query(historySQL, proposalID, window, offset)
+	if queryErr != nil {
+		return nil, fmt.Errorf("query proposal history: %w", queryErr)
+	}
+	defer rows.Close()
+	var (
+		threadID           int64
+		ownerID            int64
+		revision           int64
+		kind               string
+		actorType          string
+		actorID            int64
+		actorLabel         string
+		noteText           string
+		redactedFlag       int
+		targetID           int64
+		snapshotName       string
+		snapshotParentName string
+		snapshotGeometry   string
+		occurredText       string
+	)
+	out := make([]ProposalEvent, 0)
+	for rows.Next() {
+		if err := rows.Scan(&threadID, &ownerID, &revision, &kind, &actorType, &actorID, &actorLabel, &noteText, &redactedFlag, &targetID, &snapshotName, &snapshotParentName, &snapshotGeometry, &occurredText); err != nil {
+			return nil, fmt.Errorf("scan proposal event: %w", err)
+		}
+		out = append(out, decodeProposalEvent(threadID, ownerID, revision, kind, actorType, actorID, actorLabel, noteText, redactedFlag, targetID, snapshotName, snapshotParentName, snapshotGeometry, occurredText))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListHashRegionProposalRevisions returns every candidate version ever stored
+// for one thread, oldest first: the original submission plus each admin
+// correction. Masked versions keep their identity and timestamp and show
+// blank text: history rows are never deleted.
+func (s *Store) ListHashRegionProposalRevisions(proposalID int64) ([]HashRegionProposal, error) {
+	head, headErr := readProposalDB(s.db, proposalID)
+	if headErr != nil {
+		return nil, headErr
+	}
+	versionSQL := "SELECT revision, name, parent_name, note, geometry_json, created_at FROM hash_region_proposal_events WHERE proposal_id = ? AND (kind = 'submitted' OR kind = 'revision') ORDER BY revision ASC"
+	rows, queryErr := s.db.Query(versionSQL, proposalID)
+	if queryErr != nil {
+		return nil, fmt.Errorf("query proposal versions: %w", queryErr)
+	}
+	defer rows.Close()
+	var (
+		revision     int64
+		regionName   string
+		parentName   string
+		noteText     string
+		geometryText string
+		occurredText string
+	)
+	out := make([]HashRegionProposal, 0)
+	for rows.Next() {
+		if err := rows.Scan(&revision, &regionName, &parentName, &noteText, &geometryText, &occurredText); err != nil {
+			return nil, fmt.Errorf("scan proposal version: %w", err)
+		}
+		decoded, decodeErr := decodeProposalHead(proposalID, regionName, parentName, noteText, geometryText, head.Status, revision, 0, occurredText, occurredText)
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		out = append(out, decoded)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RecordHashRegionProposal stores one validated visitor submission.
+// The HTTP boundary has already canonicalised the name, checked the optional
+// parent against the approved set, and validated the geometry with the shared
+// hash-region validators; this layer keeps the exact submitted fields, keeps
+// the pending queue from holding two threads for one name, caps how many
+// threads anonymous visitors can stack, and treats a repeated client token as
+// the SAME submission rather than a second candidate.
+func (s *Store) RecordHashRegionProposal(name, parentName, note, geometryJSON, submissionKey string) (HashRegionProposal, error) {
+	regionName := strings.TrimSpace(name)
+	parent := strings.TrimSpace(parentName)
+	noteText := strings.TrimSpace(note)
+	geometryText := strings.TrimSpace(geometryJSON)
+	if len(regionName) == 0 {
+		return HashRegionProposal{}, errors.New("proposal name is required")
+	}
+	if len(geometryText) == 0 {
+		return HashRegionProposal{}, errors.New("proposal geometry is required")
+	}
+	if len(geometryText) > proposalMaxGeometryBytes {
+		return HashRegionProposal{}, ErrProposalLimitReached
+	}
+	if utf8.RuneCountInString(noteText) > proposalMaxNoteRunes {
+		return HashRegionProposal{}, fmt.Errorf("proposal note exceeds %d characters", proposalMaxNoteRunes)
+	}
+	tx, beginErr := s.db.Begin()
+	if beginErr != nil {
+		return HashRegionProposal{}, fmt.Errorf("begin proposal tx: %w", beginErr)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once Commit succeeds
+
+	keyHash := ""
+	trimmedKey := strings.TrimSpace(submissionKey)
+	if len(trimmedKey) > 0 {
+		keyHash = hashToken(trimmedKey)
+	}
+	if len(keyHash) > 0 {
+		reuseID, reuseErr := pendingProposalWithKeyTx(tx, keyHash)
+		if reuseErr != nil {
+			return HashRegionProposal{}, reuseErr
+		}
+		if reuseID > 0 {
+			existing, readErr := readProposalTx(tx, reuseID)
+			if readErr != nil {
+				return HashRegionProposal{}, readErr
+			}
+			return existing, nil
+		}
+	}
+
+	approved, approvedErr := proposalNameApprovedTx(tx, regionName)
+	if approvedErr != nil {
+		return HashRegionProposal{}, approvedErr
+	}
+	if approved {
+		return HashRegionProposal{}, ErrProposalNameTaken
+	}
+	claimant, claimantErr := pendingProposalWithNameTx(tx, regionName, 0)
+	if claimantErr != nil {
+		return HashRegionProposal{}, claimantErr
+	}
+	if claimant > 0 {
+		return HashRegionProposal{}, ErrProposalNameTaken
+	}
+
+	pending, pendingErr := countPendingProposalsTx(tx)
+	if pendingErr != nil {
+		return HashRegionProposal{}, pendingErr
+	}
+	if pending >= proposalMaxPendingThreads {
+		return HashRegionProposal{}, ErrProposalLimitReached
+	}
+
+	now := proposalNowText()
+	inserted, insertErr := tx.Exec(
+		"INSERT INTO hash_region_proposals (name, parent_name, note, geometry_json, status, revision, submission_key_hash, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+		regionName, parent, noteText, geometryText, proposalStatusPending, 1, keyHash, now, now,
+	)
+	if insertErr != nil {
+		return HashRegionProposal{}, fmt.Errorf("insert proposal thread: %w", insertErr)
+	}
+	threadID, idErr := inserted.LastInsertId()
+	if idErr != nil {
+		return HashRegionProposal{}, fmt.Errorf("proposal thread id: %w", idErr)
+	}
+	eventErr := insertProposalEventTx(tx, threadID, 1, proposalKindSubmitted, proposalActorVisitor, 0, "", noteText, 0, regionName, parent, geometryText, now)
+	if eventErr != nil {
+		return HashRegionProposal{}, eventErr
+	}
+	if err := tx.Commit(); err != nil {
+		return HashRegionProposal{}, fmt.Errorf("commit proposal: %w", err)
+	}
+	return readProposalDB(s.db, threadID)
+}
+
+// ReviseHashRegionProposal records an admin correction as a NEW version.
+// The previous head stays in the event stream, so an administrator editing a
+// candidate that another administrator already changed cannot silently drop
+// that other work: the stale expectedRevision returns ErrProposalStaleRevision
+// and the caller re-reads before trying again.
+func (s *Store) ReviseHashRegionProposal(proposalID, expectedRevision int64, name, parentName, note, geometryJSON string, adminID int64, adminLabel string) (HashRegionProposal, error) {
+	regionName := strings.TrimSpace(name)
+	parent := strings.TrimSpace(parentName)
+	noteText := strings.TrimSpace(note)
+	geometryText := strings.TrimSpace(geometryJSON)
+	if len(regionName) == 0 || len(geometryText) == 0 {
+		return HashRegionProposal{}, errors.New("proposal correction requires a name and geometry")
+	}
+	if len(geometryText) > proposalMaxGeometryBytes {
+		return HashRegionProposal{}, ErrProposalLimitReached
+	}
+	if utf8.RuneCountInString(noteText) > proposalMaxNoteRunes {
+		return HashRegionProposal{}, fmt.Errorf("proposal correction note exceeds %d characters", proposalMaxNoteRunes)
+	}
+	tx, beginErr := s.db.Begin()
+	if beginErr != nil {
+		return HashRegionProposal{}, fmt.Errorf("begin correction tx: %w", beginErr)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once Commit succeeds
+
+	head, headErr := readProposalTx(tx, proposalID)
+	if headErr != nil {
+		return HashRegionProposal{}, headErr
+	}
+	if head.Status != proposalStatusPending {
+		return HashRegionProposal{}, ErrProposalAlreadyDecided
+	}
+	if head.Revision != expectedRevision {
+		return HashRegionProposal{}, ErrProposalStaleRevision
+	}
+	if regionName != head.ProposalName {
+		taken, takenErr := proposalNameApprovedTx(tx, regionName)
+		if takenErr != nil {
+			return HashRegionProposal{}, takenErr
+		}
+		if taken {
+			return HashRegionProposal{}, ErrProposalNameTaken
+		}
+		otherPending, otherErr := pendingProposalWithNameTx(tx, regionName, proposalID)
+		if otherErr != nil {
+			return HashRegionProposal{}, otherErr
+		}
+		if otherPending > 0 {
+			return HashRegionProposal{}, ErrProposalNameTaken
+		}
+	}
+	if len(parent) > 0 {
+		parentReady, parentErr := proposalNameApprovedTx(tx, parent)
+		if parentErr != nil {
+			return HashRegionProposal{}, parentErr
+		}
+		if !parentReady {
+			return HashRegionProposal{}, ErrProposalParentUnapproved
+		}
+	}
+	revision := head.Revision + 1
+	now := proposalNowText()
+	if _, updateErr := tx.Exec(
+		"UPDATE hash_region_proposals SET name = ?, parent_name = ?, note = ?, geometry_json = ?, revision = ?, updated_at = ? WHERE id = ?",
+		regionName, parent, noteText, geometryText, revision, now, proposalID,
+	); updateErr != nil {
+		return HashRegionProposal{}, fmt.Errorf("apply proposal correction: %w", updateErr)
+	}
+	eventErr := insertProposalEventTx(tx, proposalID, revision, proposalKindRevision, proposalActorAdmin, adminID, adminLabel, noteText, 0, regionName, parent, geometryText, now)
+	if eventErr != nil {
+		return HashRegionProposal{}, eventErr
+	}
+	if err := tx.Commit(); err != nil {
+		return HashRegionProposal{}, fmt.Errorf("commit proposal correction: %w", err)
+	}
+	return readProposalDB(s.db, proposalID)
+}
+
+// AddHashRegionProposalComment appends an admin-only discussion row.
+// expectedRevision keeps a comment attached to the candidate version it was
+// written against: if an admin corrected the candidate in between, the stale
+// revision is refused rather than posting the comment onto a different shape.
+func (s *Store) AddHashRegionProposalComment(proposalID, expectedRevision int64, comment string, adminID int64, adminLabel string) error {
+	body := strings.TrimSpace(comment)
+	if len(body) == 0 {
+		return errors.New("proposal comment cannot be blank")
+	}
+	if utf8.RuneCountInString(body) > proposalMaxCommentRunes {
+		return fmt.Errorf("proposal comment exceeds %d characters", proposalMaxCommentRunes)
+	}
+	tx, beginErr := s.db.Begin()
+	if beginErr != nil {
+		return fmt.Errorf("begin comment tx: %w", beginErr)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once Commit succeeds
+
+	head, headErr := readProposalTx(tx, proposalID)
+	if headErr != nil {
+		return headErr
+	}
+	if head.Revision != expectedRevision {
+		return ErrProposalStaleRevision
+	}
+	if err := insertProposalEventTx(tx, proposalID, expectedRevision, proposalKindComment, proposalActorAdmin, adminID, adminLabel, body, 0, "", "", "", proposalNowText()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ApproveHashRegionProposal is the whole publish step in ONE transaction:
+// re-check the live candidate and its then-current approved set/parent, insert
+// the definition into hash_regions (the only table the ingestor reads), append
+// the approval event, and move the thread out of pending. Anything that fails
+// leaves nothing behind, so a half-approved candidate cannot exist and a
+// second approve can never insert a second definition.
+func (s *Store) ApproveHashRegionProposal(proposalID, expectedRevision, adminID int64, adminLabel string) (HashRegionProposal, error) {
+	tx, beginErr := s.db.Begin()
+	if beginErr != nil {
+		return HashRegionProposal{}, fmt.Errorf("begin approval tx: %w", beginErr)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once Commit succeeds
+
+	head, headErr := readProposalTx(tx, proposalID)
+	if headErr != nil {
+		return HashRegionProposal{}, headErr
+	}
+	if head.Status != proposalStatusPending {
+		return HashRegionProposal{}, ErrProposalAlreadyDecided
+	}
+	if head.Revision != expectedRevision {
+		return HashRegionProposal{}, ErrProposalStaleRevision
+	}
+	published, publishedErr := proposalNameApprovedTx(tx, head.ProposalName)
+	if publishedErr != nil {
+		return HashRegionProposal{}, publishedErr
+	}
+	if published {
+		return HashRegionProposal{}, ErrProposalNameTaken
+	}
+	if len(head.ParentName) > 0 {
+		parentReady, parentErr := proposalNameApprovedTx(tx, head.ParentName)
+		if parentErr != nil {
+			return HashRegionProposal{}, parentErr
+		}
+		if !parentReady {
+			return HashRegionProposal{}, ErrProposalParentUnapproved
+		}
+	}
+	now := proposalNowText()
+	description := ""
+	if !head.NoteRedacted {
+		description = head.Note
+	}
+	if _, err := tx.Exec(
+		"INSERT INTO hash_regions (name, parent_name, description, color, geometry_json, created_at) VALUES (?,?,?,?,?,?)",
+		head.ProposalName, head.ParentName, description, "", head.GeometryJSON, now,
+	); err != nil {
+		return HashRegionProposal{}, fmt.Errorf("publish approved hash region: %w", err)
+	}
+	if _, err := tx.Exec(
+		"UPDATE hash_region_proposals SET status = ?, updated_at = ? WHERE id = ?",
+		proposalStatusApproved, now, proposalID,
+	); err != nil {
+		return HashRegionProposal{}, fmt.Errorf("record proposal decision: %w", err)
+	}
+	if err := insertProposalEventTx(tx, proposalID, head.Revision, proposalKindApprove, proposalActorAdmin, adminID, adminLabel, "", 0, head.ProposalName, head.ParentName, head.GeometryJSON, now); err != nil {
+		return HashRegionProposal{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return HashRegionProposal{}, fmt.Errorf("commit proposal approval: %w", err)
+	}
+	return readProposalDB(s.db, proposalID)
+}
+
+// RejectHashRegionProposal records a rejection together with the required
+// administrator-written reason. The reason is never optional: a rejection
+// without one leaves no usable history, and visitors do not receive it in v1
+// but administrators must be able to read it later. Rejected threads keep
+// their prior events and can be reopened.
+func (s *Store) RejectHashRegionProposal(proposalID, expectedRevision int64, reason string, adminID int64, adminLabel string) (HashRegionProposal, error) {
+	explanation := strings.TrimSpace(reason)
+	if len(explanation) == 0 {
+		return HashRegionProposal{}, ErrProposalReasonRequired
+	}
+	if utf8.RuneCountInString(explanation) > proposalMaxReasonRunes {
+		return HashRegionProposal{}, fmt.Errorf("rejection reason exceeds %d characters", proposalMaxReasonRunes)
+	}
+	tx, beginErr := s.db.Begin()
+	if beginErr != nil {
+		return HashRegionProposal{}, fmt.Errorf("begin rejection tx: %w", beginErr)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once Commit succeeds
+
+	head, headErr := readProposalTx(tx, proposalID)
+	if headErr != nil {
+		return HashRegionProposal{}, headErr
+	}
+	if head.Status != proposalStatusPending {
+		return HashRegionProposal{}, ErrProposalAlreadyDecided
+	}
+	if head.Revision != expectedRevision {
+		return HashRegionProposal{}, ErrProposalStaleRevision
+	}
+	now := proposalNowText()
+	if _, err := tx.Exec(
+		"UPDATE hash_region_proposals SET status = ?, updated_at = ? WHERE id = ?",
+		proposalStatusRejected, now, proposalID,
+	); err != nil {
+		return HashRegionProposal{}, fmt.Errorf("record proposal rejection: %w", err)
+	}
+	if err := insertProposalEventTx(tx, proposalID, head.Revision, proposalKindReject, proposalActorAdmin, adminID, adminLabel, explanation, 0, head.ProposalName, head.ParentName, head.GeometryJSON, now); err != nil {
+		return HashRegionProposal{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return HashRegionProposal{}, fmt.Errorf("commit proposal rejection: %w", err)
+	}
+	return readProposalDB(s.db, proposalID)
+}
+
+// ReopenHashRegionProposal returns a rejected thread to pending.
+// Reopening is another appended event: the rejection and its reason stay in
+// the permanent history, and the candidate returns with the same revision so
+// reviewers can see exactly which version was reconsidered.
+func (s *Store) ReopenHashRegionProposal(proposalID, expectedRevision, adminID int64, adminLabel string) (HashRegionProposal, error) {
+	tx, beginErr := s.db.Begin()
+	if beginErr != nil {
+		return HashRegionProposal{}, fmt.Errorf("begin reopen tx: %w", beginErr)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once Commit succeeds
+
+	head, headErr := readProposalTx(tx, proposalID)
+	if headErr != nil {
+		return HashRegionProposal{}, headErr
+	}
+	if head.Status != proposalStatusRejected {
+		return HashRegionProposal{}, ErrProposalAlreadyDecided
+	}
+	if head.Revision != expectedRevision {
+		return HashRegionProposal{}, ErrProposalStaleRevision
+	}
+	now := proposalNowText()
+	if _, err := tx.Exec(
+		"UPDATE hash_region_proposals SET status = ?, updated_at = ? WHERE id = ?",
+		proposalStatusPending, now, proposalID,
+	); err != nil {
+		return HashRegionProposal{}, fmt.Errorf("record proposal reopening: %w", err)
+	}
+	if err := insertProposalEventTx(tx, proposalID, head.Revision, proposalKindReopen, proposalActorAdmin, adminID, adminLabel, "", 0, head.ProposalName, head.ParentName, head.GeometryJSON, now); err != nil {
+		return HashRegionProposal{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return HashRegionProposal{}, fmt.Errorf("commit proposal reopening: %w", err)
+	}
+	return readProposalDB(s.db, proposalID)
+}
+
+// RedactHashRegionProposalEvent is the narrow content mask for an
+// accidentally submitted secret or personal datum. It is the ONE permitted
+// update to a history row: the row's identity (id, kind, actor, revision,
+// timestamp, redaction flag) and its candidate snapshot survive, and only the
+// free-text column for that kind is blanked — names are normalized transport-
+// scope labels and geometry is validator-canonicalised numbers, so the note is
+// the only field that can carry an accidentally included secret, and keeping
+// the snapshot is what keeps every proposed version readable after masking.
+// No row is ever deleted, and this call always appends a redaction event
+// naming the masked row, so the record says that something was removed
+// without still carrying it.
+//
+// When the masked row is also the live candidate, the head note is masked in
+// the same transaction: otherwise the queue would keep showing the leak even
+// though the history no longer does.
+func (s *Store) RedactHashRegionProposalEvent(eventID int64, reason string, adminID int64, adminLabel string) error {
+	explanation := strings.TrimSpace(reason)
+	if len(explanation) == 0 {
+		return errors.New("redaction requires a reason")
+	}
+	if utf8.RuneCountInString(explanation) > proposalMaxReasonRunes {
+		return fmt.Errorf("redaction reason exceeds %d characters", proposalMaxReasonRunes)
+	}
+	tx, beginErr := s.db.Begin()
+	if beginErr != nil {
+		return fmt.Errorf("begin redaction tx: %w", beginErr)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once Commit succeeds
+
+	var stillOpen int64
+	markerSQL := "SELECT COALESCE(MAX(id), 0) FROM hash_region_proposal_events WHERE id = ? AND redacted = 0"
+	if err := tx.QueryRow(markerSQL, eventID).Scan(&stillOpen); err != nil {
+		return fmt.Errorf("inspect redaction target: %w", err)
+	}
+	if stillOpen == 0 {
+		return ErrProposalRedactionTargetMissing
+	}
+	var (
+		targetProposalID int64
+		targetRevision   int64
+		targetKind       string
+	)
+	readBackSQL := "SELECT proposal_id, revision, kind FROM hash_region_proposal_events WHERE id = ?"
+	if err := tx.QueryRow(readBackSQL, eventID).Scan(&targetProposalID, &targetRevision, &targetKind); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrProposalRedactionTargetMissing
+		}
+		return fmt.Errorf("read redaction target: %w", err)
+	}
+	now := proposalNowText()
+	maskSQL := "UPDATE hash_region_proposal_events SET redacted = 1, note = '' WHERE id = ?"
+	if _, err := tx.Exec(maskSQL, eventID); err != nil {
+		return fmt.Errorf("apply redaction mask: %w", err)
+	}
+	if targetKind == proposalKindSubmitted || targetKind == proposalKindRevision {
+		head, headErr := readProposalTx(tx, targetProposalID)
+		if headErr != nil {
+			return headErr
+		}
+		if head.Revision == targetRevision && !head.NoteRedacted {
+			if _, err := tx.Exec(
+				"UPDATE hash_region_proposals SET note = '', note_redacted = 1, updated_at = ? WHERE id = ?",
+				now, targetProposalID,
+			); err != nil {
+				return fmt.Errorf("mask proposal head note: %w", err)
+			}
+		}
+	}
+	if err := insertProposalEventTx(tx, targetProposalID, targetRevision, proposalKindRedaction, proposalActorAdmin, adminID, adminLabel, explanation, eventID, "", "", "", now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RedactHashRegionProposalNote masks the live head note of a thread.
+// It exists because a leaked note in the head would otherwise keep being
+// re-displayed by the queue on every page load while the masked history rows
+// stay silent. The thread, its revision counter and every event survive; only
+// the head's note text is blanked, note_redacted flags that it was, and the
+// appended redaction event (redaction target 0, meaning this head row) records
+// why.
+func (s *Store) RedactHashRegionProposalNote(proposalID, expectedRevision int64, reason string, adminID int64, adminLabel string) error {
+	explanation := strings.TrimSpace(reason)
+	if len(explanation) == 0 {
+		return errors.New("redaction requires a reason")
+	}
+	if utf8.RuneCountInString(explanation) > proposalMaxReasonRunes {
+		return fmt.Errorf("redaction reason exceeds %d characters", proposalMaxReasonRunes)
+	}
+	tx, beginErr := s.db.Begin()
+	if beginErr != nil {
+		return fmt.Errorf("begin head redaction tx: %w", beginErr)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once Commit succeeds
+
+	head, headErr := readProposalTx(tx, proposalID)
+	if headErr != nil {
+		return headErr
+	}
+	if head.Revision != expectedRevision {
+		return ErrProposalStaleRevision
+	}
+	if head.NoteRedacted {
+		return ErrProposalRedactionTargetMissing
+	}
+	now := proposalNowText()
+	if _, err := tx.Exec(
+		"UPDATE hash_region_proposals SET note = '', note_redacted = 1, updated_at = ? WHERE id = ?",
+		now, proposalID,
+	); err != nil {
+		return fmt.Errorf("mask proposal head note: %w", err)
+	}
+	if err := insertProposalEventTx(tx, proposalID, head.Revision, proposalKindRedaction, proposalActorAdmin, adminID, adminLabel, explanation, 0, head.ProposalName, head.ParentName, head.GeometryJSON, now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func hashToken(token string) string {
