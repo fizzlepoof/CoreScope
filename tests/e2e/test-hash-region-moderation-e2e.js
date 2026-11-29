@@ -50,6 +50,7 @@ async function fixture(run) {
   const a = head(11, '#fixture-a');
   const b = head(22, '#fixture-b');
   const heads = new Map([[11, a], [22, b]]);
+  const approvedRegions = [{ name: '#fixture-approved', geometryJson: JSON.stringify(approved) }];
   const events = new Map([[11, [event(a, 1101, 'A-only event', historical)]],
     [22, [event(b, 2201, 'B-only event', historical)]]]);
   const gets = [];
@@ -58,6 +59,8 @@ async function fixture(run) {
   const failures = new Map();
   const errors = [];
   let queueReads = 0;
+  let editorReads = 0;
+  let countyReads = 0;
   const contentType = { '.html': 'text/html', '.css': 'text/css', '.js': 'application/javascript', '.svg': 'image/svg+xml' };
 
   const server = http.createServer(async (request, response) => {
@@ -69,15 +72,15 @@ async function fixture(run) {
       const url = new URL(request.url, 'http://localhost');
       const name = url.pathname;
       if (name === '/api/admin/me') return send({ username: 'fixture moderator' });
-      if (name === '/api/admin/hash-regions') return send({ hashRegionDefinitions: [], saveRevision: 0 });
+      if (name === '/api/admin/hash-regions') { editorReads++; return send({ hashRegionDefinitions: [], saveRevision: 0 }); }
       if (name === '/api/config/client') return send({});
-      if (name === '/geo/us-counties.geojson') return send({ type: 'FeatureCollection', features: [] });
+      if (name === '/geo/us-counties.geojson') { countyReads++; return send({ type: 'FeatureCollection', features: [] }); }
       if (name === api && request.method === 'GET') {
         queueReads++;
         const status = url.searchParams.get('status');
         const proposals = [...heads.values()].filter(proposal => status === 'all' || proposal.status === status);
         return send({ proposals, total: proposals.length, pendingCount: [...heads.values()].filter(p => p.status === 'pending').length,
-          approved: [{ name: '#fixture-approved', geometryJson: JSON.stringify(approved) }] });
+          approved: approvedRegions });
       }
       if (name.startsWith(api + '/')) {
         const action = name.slice(api.length + 1);
@@ -140,6 +143,7 @@ async function fixture(run) {
           rows.push(event(proposal, nextId, body.comment, JSON.parse(proposal.geometryJson)));
         } else if (action === 'approve') {
           proposal.status = 'approved';
+          approvedRegions.push({ name: proposal.proposalName, geometryJson: proposal.geometryJson });
           rows.push(event(proposal, nextId, '', JSON.parse(proposal.geometryJson), 'approve'));
         } else if (action === 'redact') {
           rows.push(event(proposal, nextId, body.reason, JSON.parse(proposal.geometryJson), 'redaction'));
@@ -152,7 +156,7 @@ async function fixture(run) {
         const { proposalId, proposalName, parentName, status, revision } = proposal;
         return send({ proposalId, proposalName, parentName, status, revision });
       }
-      const file = path.resolve(root, '.' + (name === '/admin/hash-regions' ? name + '.html' : name));
+      const file = path.resolve(root, '.' + (name === '/admin/hash-regions' || name === '/admin/region-proposals' ? name + '.html' : name));
       if (request.method !== 'GET' || !file.startsWith(root + path.sep) || !fs.existsSync(file)) {
         return response.writeHead(404).end();
       }
@@ -209,6 +213,30 @@ async function fixture(run) {
       };
     }, { api, cdn });
     await page.goto(origin + '/admin/hash-regions', { timeout: 10000 });
+    await page.waitForFunction(() => document.body.classList.contains('authed')).catch(() => {
+      throw new Error('admin shell did not initialize: ' + errors.join('; '));
+    });
+    assert.equal(await page.locator('#region-editor-list').count(), 1, 'Regions keeps its editor');
+    assert.equal(await page.locator('#proposal-review-section').count(), 0, 'Regions does not contain the review queue');
+    assert.equal(queueReads, 0, 'Regions does not load moderation data');
+    assert.equal(editorReads, 1, 'Regions loads its own editor data');
+    const editorReadCount = editorReads;
+    const countyReadCount = countyReads;
+    const desktopLink = page.getByRole('link', { name: 'Region Proposals', exact: true });
+    await desktopLink.waitFor();
+    assert.equal(await desktopLink.getAttribute('href'), '/admin/region-proposals');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('#hamburger').click();
+    const mobileLink = page.getByRole('link', { name: 'Region Proposals', exact: true });
+    await mobileLink.waitFor();
+    assert.equal(await mobileLink.isVisible(), true, 'proposal navigation is available in the phone menu');
+    await mobileLink.click();
+    await page.waitForURL('**/admin/region-proposals');
+    assert.equal(await page.locator('#proposal-review-section').count(), 1, 'the dedicated proposal page owns the queue');
+    assert.equal(await page.locator('#region-editor-list').count(), 0, 'proposal moderation is independent of editor form nodes');
+    assert.equal(editorReads, editorReadCount, 'proposal moderation does not fetch editor data');
+    assert.equal(countyReads, countyReadCount, 'proposal moderation does not fetch editor-only county data');
+    await page.setViewportSize({ width: 1280, height: 900 });
     await page.locator('.proposal-thread-card').first().waitFor();
     await run({ page, a, b, events, gets, writes, gate: key => holdNext(gates, key), failures,
       queueReads: () => queueReads });
@@ -316,8 +344,10 @@ test('owned writes refresh the active page, candidate revision, and a head leavi
   await page.locator('#proposal-redact-note-btn').click();
   await rows(page).getByText('synthetic head mask').waitFor();
   assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.');
+  const geometryCountBeforeApproval = await page.evaluate(() => window.fixture.geometry.length);
   await page.locator('#proposal-approve-btn').click();
   await text(page, '#proposal-selected-status', 'revision 3 (approved)');
+  await page.waitForFunction(count => window.fixture.geometry.length > count, geometryCountBeforeApproval);
   await rows(page).getByText('approve · r3').waitFor();
   await page.locator('.proposal-thread-card').filter({ hasText: '#corrected-fixture' }).waitFor({ state: 'detached' });
   assert.ok(gets.slice(1).every(read => read.offset === 100));

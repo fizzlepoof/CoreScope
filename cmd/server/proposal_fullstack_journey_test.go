@@ -65,6 +65,9 @@ func newProposalJourney(t *testing.T) *proposalJourney {
 	router.HandleFunc("/admin/hash-regions", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, filepath.Join(publicRoot, "admin", "hash-regions.html"))
 	}).Methods("GET")
+	router.HandleFunc("/admin/region-proposals", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, filepath.Join(publicRoot, "admin", "region-proposals.html"))
+	}).Methods("GET")
 	router.PathPrefix("/").Handler(
 		spaHandler(publicRoot, http.FileServer(http.Dir(publicRoot))))
 
@@ -582,17 +585,21 @@ func TestFullStackRedactionTombstonesReadBackThroughRegisteredRoutes(t *testing.
 }
 
 // TestFullStackAdminPageServesRegisteredProposalUI asserts the registered
-// server actually serves the admin review page (the pretty /admin/hash-regions
+// server actually serves the admin review page (the pretty /admin/region-proposals
 // alias and its script) — the premise of the browser journey. If the alias or
 // the static root stops serving, a Chromium lane would silently test nothing.
 func TestFullStackAdminPageServesRegisteredProposalUI(t *testing.T) {
 	j := newProposalJourney(t)
-	status, body := j.visit(http.MethodGet, "/admin/hash-regions", "", false)
+	status, body := j.visit(http.MethodGet, "/admin/region-proposals", "", false)
 	if status != http.StatusOK {
-		t.Fatalf("registered /admin/hash-regions alias: want 200, got %d", status)
+		t.Fatalf("registered /admin/region-proposals alias: want 200, got %d", status)
 	}
 	if !strings.Contains(string(body), "proposal-review-section") {
 		t.Fatalf("served admin page lacks the proposal review section: %d bytes", len(body))
+	}
+	editorStatus, editorBody := j.visit(http.MethodGet, "/admin/hash-regions", "", false)
+	if editorStatus != http.StatusOK || strings.Contains(string(editorBody), "proposal-review-section") {
+		t.Fatalf("Regions editor must remain served separately without the review queue: status=%d", editorStatus)
 	}
 	scriptStatus, scriptBody := j.visit(http.MethodGet, "/admin/hash-regions.js", "", false)
 	if scriptStatus != http.StatusOK || !strings.Contains(string(scriptBody), "proposalQueuePath") {

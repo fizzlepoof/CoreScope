@@ -55,9 +55,12 @@ assert.equal(core.proposalActionPath('reject'), '/api/admin/proposals/hash-regio
 assert.equal(core.proposalDecisionText({ proposalId: 4, proposalName: '#new bay', revision: 2, status: 'approved' }),
   'Thread #new bay settled as approved at revision 2.', 'decision confirmation reports the settled state without promising publication timing');
 
-const adminHTML = fs.readFileSync(fromRepositoryRoot('public', 'admin', 'hash-regions.html'), 'utf8');
+const editorHTML = fs.readFileSync(fromRepositoryRoot('public', 'admin', 'hash-regions.html'), 'utf8');
+const adminHTML = fs.readFileSync(fromRepositoryRoot('public', 'admin', 'region-proposals.html'), 'utf8');
 const adminJS = fs.readFileSync(fromRepositoryRoot('public', 'admin', 'hash-regions.js'), 'utf8');
-assert.match(adminHTML, /id="proposal-review-section"/, 'admin area carries a proposal review section');
+assert.doesNotMatch(editorHTML, /proposal-review-section/, 'Regions contains no duplicate or hidden proposal queue');
+assert.match(adminHTML, /id="proposal-review-section"/, 'dedicated proposal page carries the review section');
+assert.doesNotMatch(adminHTML, /id="region-editor-list"/, 'proposal page does not depend on editor form nodes');
 assert.match(adminHTML, /id="proposal-queue-status"[^>]*role="status"/, 'queue count is announced to assistive tech');
 assert.match(adminHTML, /id="proposal-queue-list"/, 'queue rows render into a dedicated container');
 assert.match(adminHTML, /id="proposal-reject-reason"/, 'rejection exposes a required admin reason field');

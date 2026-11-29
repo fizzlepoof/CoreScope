@@ -277,6 +277,8 @@
   var core = window.HashRegionAdminCore;
 
   var listEl = document.getElementById('region-editor-list');
+  var isEditorPage = !!listEl;
+  var isProposalPage = !!document.getElementById('proposal-review-section');
   var errorEl = document.getElementById('regions-error');
   var saveBtn = document.getElementById('save-regions-btn');
   var saveStatus = document.getElementById('save-status');
@@ -854,6 +856,10 @@
   }
 
   function showError(error) {
+    if (!errorEl) {
+      if (proposalQueueStatus) proposalQueueStatus.textContent = error.message || String(error);
+      return;
+    }
     errorEl.style.display = 'block';
     errorEl.textContent = error.message || String(error);
   }
@@ -1337,6 +1343,7 @@
     });
   }
 
+  if (isEditorPage) {
   exportRegionsBtn.addEventListener('click', function () {
     var link = document.createElement('a');
     link.href = '/api/admin/hash-regions/export';
@@ -1490,9 +1497,11 @@
       } else {
         saveStatus.textContent = '';
       }
-    }).then(function () { updatePayloadStatus(); });
+  }).then(function () { updatePayloadStatus(); });
   });
+  }
 
+  if (isProposalPage) {
   proposalApproveBtn.addEventListener('click', function () { postModerationAction('approve', {}); });
   // PRO-1427 finding 6: decided threads stay reachable. The filter switches
   // the bounded queue window between pending and decided classes; the more
@@ -1603,13 +1612,17 @@
     }
     postModerationAction('comment', { comment: comment });
   });
+  }
 
-  loadCounties();
-  Promise.all([fetchJSON('/api/admin/me'), loadRegions(), loadMapConfig()]).then(function (results) {
+  if (isEditorPage) loadCounties();
+  var startupLoads = [fetchJSON('/api/admin/me')];
+  if (isEditorPage) startupLoads.push(loadRegions());
+  if (isEditorPage || isProposalPage) startupLoads.push(loadMapConfig());
+  Promise.all(startupLoads).then(function (results) {
     window.renderAccountMenu(results[0]);
   }).then(function () {
     document.body.classList.add('authed');
-    return loadProposalQueue();
+    return isProposalPage ? loadProposalQueue() : null;
   }).catch(function (error) {
     if (error.message !== 'not logged in') {
       console.error('[admin-hash-regions]', error);
