@@ -1672,8 +1672,10 @@ backup_admin_state() (
     trap '\''rm -rf "$tmp"'\'' EXIT
     cd "$tmp"
     sqlite3 -init /dev/null -batch -bail -readonly "$db" ".timeout 5000" ".backup admin.db"
-    [ "$(sqlite3 -init /dev/null -batch -bail admin.db "PRAGMA journal_mode=DELETE;")" = delete ]
-    [ "$(sqlite3 -init /dev/null -batch -bail -readonly admin.db "$2")" = "$(printf "delete\n7\nok")" ]
+    output=$(sqlite3 -init /dev/null -batch -bail admin.db "PRAGMA journal_mode=DELETE;") || exit 1
+    [ "$output" = delete ]
+    output=$(sqlite3 -init /dev/null -batch -bail -readonly admin.db "$2") || exit 1
+    [ "$output" = "$(printf "delete\n7\nok")" ]
     digest=$(sha256sum < admin.db)
     printf "%s\n" "${digest%% *}"
     cat admin.db
@@ -1713,7 +1715,11 @@ cmd_backup() {
 
   info "Backing up to ${BACKUP_DIR}/"
 
-  backup_admin_state "$BACKUP_DIR" || return 1
+  if [ "${2:-}" != packet-only ]; then
+    backup_admin_state "$BACKUP_DIR" || return 1
+  else
+    info "Packet-only safety backup: current admin state is not included"
+  fi
 
   # Database
   # Always use bind mount path (from .env or default)
@@ -1785,7 +1791,8 @@ stage_admin_recovery() {
     cat > "$tmp/admin.db"
     digest=$(sha256sum < "$tmp/admin.db")
     [ "${digest%% *}" = "$2" ]
-    [ "$(sqlite3 -init /dev/null -batch -bail -readonly "$tmp/admin.db" "$1")" = "$(printf "delete\n7\nok")" ]
+    output=$(sqlite3 -init /dev/null -batch -bail -readonly "$tmp/admin.db" "$1") || exit 1
+    [ "$output" = "$(printf "delete\n7\nok")" ]
   ' sh "$ADMIN_SNAPSHOT_CHECK" "$expected" < "$stage/admin.db"
 }
 
@@ -1880,7 +1887,11 @@ cmd_restore() (
   info "Backing up current state..."
   mkdir -p ./backups || return 1
   pre_restore=$(mktemp -d "./backups/corescope-pre-restore-$(date +%Y%m%d-%H%M%S)-XXXXXX") || return 1
-  cmd_backup "$pre_restore" || return 1
+  if $recover_admin; then
+    cmd_backup "$pre_restore" || return 1
+  else
+    cmd_backup "$pre_restore" packet-only || return 1
+  fi
   if $recover_admin && admin_state_paths_exist "$pre_restore"; then
     err "Admin recovery refused: production still has admin state"
     return 1
@@ -1894,16 +1905,6 @@ cmd_restore() (
   if [[ $'\n'$containers$'\n' = *$'\ncorescope-prod\n'* ]]; then
     err "Production is still running; restore aborted without replacing files"
     return 1
-  fi
-
-  if $recover_admin; then
-    # No sidecar deletion, and hard link installation cannot clobber a file
-    # that appeared after the check. Both paths are on the same filesystem.
-    if admin_state_paths_exist "$PROD_DATA" || ! ln "$admin_stage/admin.db" "$PROD_DATA/"; then
-      err "Could not install admin.db into a clean destination; restore aborted"
-      return 1
-    fi
-    log "Verified admin state admin.db recovered"
   fi
 
   # Restore database
@@ -1930,6 +1931,16 @@ cmd_restore() (
     DEST_THEME="$PROD_DATA/theme.json"
     cp "$THEME_FILE" "$DEST_THEME" || return 1
     log "theme.json restored"
+  fi
+
+  if $recover_admin; then
+    # No sidecar deletion, and hard link installation cannot clobber a file
+    # that appeared after the check. Both paths are on the same filesystem.
+    if admin_state_paths_exist "$PROD_DATA" || ! ln "$admin_stage/admin.db" "$PROD_DATA/"; then
+      err "Could not install admin.db into a clean destination; restore aborted"
+      return 1
+    fi
+    log "Verified admin state admin.db recovered"
   fi
 
   launch_prod -d prod || return 1

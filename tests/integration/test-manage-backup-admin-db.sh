@@ -428,6 +428,9 @@ restore_preserves_corrupt_admin_without_weakening_backup() {
   fi
   [ ! -e "$root/explicit-backup/admin.db" ] || return 1
   restore || { cat "$root/result" >&2; return 1; }
+  local safety=( "$root"/work/backups/corescope-pre-restore-* )
+  [ "${#safety[@]}" = 1 ] && [ -f "${safety[0]}/meshcore.db" ] &&
+    [ ! -e "${safety[0]}/admin.db" ] || return 1
   cmp -s "$root/before.db" "$prod/admin.db" &&
     [ "$(< "$prod/meshcore.db")" = 'synthetic archive packet data' ]
 }
