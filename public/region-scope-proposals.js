@@ -44,7 +44,7 @@
   }
 
   function proposalMember(geometry) {
-    while (geometry && geometry.type === 'Feature') {
+    if (geometry && geometry.type === 'Feature') {
       geometry = geometry.geometry;
       if (geometry == null) throw new Error('Feature must include geometry.');
     }

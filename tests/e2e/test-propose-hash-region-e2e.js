@@ -107,6 +107,7 @@ async function run() {
         await runCountyPickerTests(desktopPage);
         await runCountyVsUploadTests(desktopPage);
         await test('mixed FeatureCollection cannot be previewed or submitted', () => runInvalidPreviewTest(desktopPage, 'mixed'));
+        await test('nested Feature wrapper cannot be previewed or submitted', () => runInvalidPreviewTest(desktopPage, 'nested'));
         await test('self-intersecting polygon cannot be previewed or submitted', () => runInvalidPreviewTest(desktopPage, 'crossing'));
         await test('mobile form warns about sensitive input and explains note visibility before submission', () => runPrivacyTest(mobilePage));
         await test('clearing counties uses the file currently in the chooser', () => runCountyUploadFallbackTest(desktopPage));
@@ -479,6 +480,10 @@ async function runInvalidPreviewTest(page, invalidKind) {
   const mixed = { type: 'FeatureCollection', features: [
     { type: 'Feature', geometry: valid }, { type: 'Feature', geometry: { type: 'Point', coordinates: [0, 0] } },
   ] };
+  const nested = { type: 'FeatureCollection', features: [
+    { type: 'Feature', geometry: { type: 'Feature', geometry: valid } },
+    { type: 'Feature', geometry: { type: 'Polygon', coordinates: [[[4, 0], [6, 0], [6, 2], [4, 2], [4, 0]]] } },
+  ] };
   const crossing = { type: 'Polygon', coordinates: [[[0, 0], [3, 3], [0, 3], [2, 0], [0, 0]]] };
   const submit = page.locator('#propose-submit');
   const status = page.locator('#propose-status');
@@ -488,8 +493,8 @@ async function runInvalidPreviewTest(page, invalidKind) {
   await page.click('#propose-review');
   assert.ok(await submit.isEnabled(), 'valid starting preview enables Submit');
 
-  if (invalidKind === 'mixed') {
-    await paste.fill(JSON.stringify(mixed));
+  if (invalidKind === 'mixed' || invalidKind === 'nested') {
+    await paste.fill(JSON.stringify(invalidKind === 'mixed' ? mixed : nested));
     await page.click('#propose-review');
   } else {
     await paste.clear();
@@ -501,7 +506,7 @@ async function runInvalidPreviewTest(page, invalidKind) {
   assert.ok(await submit.isDisabled(), 'invalid geometry cannot enable Submit');
   const message = await status.textContent();
   assert.match(message, /Cannot preview/, 'no successful candidate preview is shown');
-  assert.match(message, invalidKind === 'mixed' ? /Polygon or MultiPolygon/i : /self-intersect/i);
+  assert.match(message, invalidKind === 'crossing' ? /self-intersect/i : /Polygon or MultiPolygon/i);
 
   const postCount = proposalPosts.length;
   // Exercise the handler as well as the native disabled control.
