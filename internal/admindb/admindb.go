@@ -899,7 +899,30 @@ const (
 	proposalMaxPendingThreads = 200
 	proposalMaxEventsPage     = 200
 	proposalMaxQueuePage      = 200
+	// proposalMaxNameRunes and proposalMaxApprovedRegions mirror the canonical
+	// hash-region rules the admin editor enforces in cmd/server (routes.go
+	// maxHashRegionNameLen / maxHashRegionEntries). Names are additionally
+	// normalized to the '#' spelling before any check or write, so a moderation
+	// correction can never store or publish an unnormalized name.
+	proposalMaxNameRunes       = 64
+	proposalMaxApprovedRegions = 100
 )
+
+// normalizeProposalRegionName applies the canonical '#' prefix rule to a
+// proposal/correction name. It is the same single rule the ordinary editor's
+// normalizeHashRegionName uses; keeping it here means every writer of the
+// hash_regions table — public submission, admin correction and approval —
+// funnels through identical spelling before uniqueness or capacity is judged.
+func normalizeProposalRegionName(raw string) string {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return ""
+	}
+	if !strings.HasPrefix(name, "#") {
+		name = "#" + name
+	}
+	return name
+}
 
 // ErrProposalMissing is returned for a proposal thread that does not exist.
 var ErrProposalMissing = errors.New("hash region proposal is not present")
@@ -926,6 +949,11 @@ var ErrProposalReasonRequired = errors.New("rejection requires an administrator-
 // ErrProposalLimitReached is returned when the pending-proposal capacity is
 // reached; anonymous visitors cannot stack the queue without bound.
 var ErrProposalLimitReached = errors.New("pending hash region proposal capacity reached")
+
+// ErrProposalApprovedLimitReached is returned when approving would publish
+// beyond the canonical approved-region capacity; like the editor's entry cap,
+// it refuses the publish instead of silently exceeding the ingestor's budget.
+var ErrProposalApprovedLimitReached = errors.New("approved hash region capacity reached")
 
 // ErrProposalParentUnapproved is returned at approval time when the selected
 // parent is no longer an approved region (an intervening admin change), so the
@@ -1181,6 +1209,16 @@ func countPendingProposalsTx(tx *sql.Tx) (int64, error) {
 	return count, nil
 }
 
+// countApprovedRegionsTx counts the live approved set inside a transaction, so
+// the approval capacity gate is judged against the same snapshot that publishes.
+func countApprovedRegionsTx(tx *sql.Tx) (int64, error) {
+	var count int64
+	if err := tx.QueryRow("SELECT COUNT(name) FROM hash_regions").Scan(&count); err != nil {
+		return 0, fmt.Errorf("count approved hash regions: %w", err)
+	}
+	return count, nil
+}
+
 // readProposalTx reads one head inside a transaction. Every guarded write
 // starts here so the guard and the write it guards are decided against the
 // same instant of the record.
@@ -1417,12 +1455,15 @@ func (s *Store) ListHashRegionProposalRevisions(proposalID int64) ([]HashRegionP
 // threads anonymous visitors can stack, and treats a repeated client token as
 // the SAME submission rather than a second candidate.
 func (s *Store) RecordHashRegionProposal(name, parentName, note, geometryJSON, submissionKey string) (HashRegionProposal, error) {
-	regionName := strings.TrimSpace(name)
-	parent := strings.TrimSpace(parentName)
+	regionName := normalizeProposalRegionName(name)
+	parent := normalizeProposalRegionName(parentName)
 	noteText := strings.TrimSpace(note)
 	geometryText := strings.TrimSpace(geometryJSON)
 	if len(regionName) == 0 {
 		return HashRegionProposal{}, errors.New("proposal name is required")
+	}
+	if utf8.RuneCountInString(regionName) > proposalMaxNameRunes {
+		return HashRegionProposal{}, fmt.Errorf("hash region name %q exceeds %d characters", regionName, proposalMaxNameRunes)
 	}
 	if len(geometryText) == 0 {
 		return HashRegionProposal{}, errors.New("proposal geometry is required")
@@ -1511,12 +1552,19 @@ func (s *Store) RecordHashRegionProposal(name, parentName, note, geometryJSON, s
 // that other work: the stale expectedRevision returns ErrProposalStaleRevision
 // and the caller re-reads before trying again.
 func (s *Store) ReviseHashRegionProposal(proposalID, expectedRevision int64, name, parentName, note, geometryJSON string, adminID int64, adminLabel string) (HashRegionProposal, error) {
-	regionName := strings.TrimSpace(name)
-	parent := strings.TrimSpace(parentName)
+	// Canonical spelling and length are enforced HERE, not just at the HTTP
+	// boundary: correction is one of the two writers of a live proposal name,
+	// and approval publishes whatever this stores. A hand-built Store call can
+	// no longer smuggle an unnormalized or over-length name into history.
+	regionName := normalizeProposalRegionName(name)
+	parent := normalizeProposalRegionName(parentName)
 	noteText := strings.TrimSpace(note)
 	geometryText := strings.TrimSpace(geometryJSON)
 	if len(regionName) == 0 || len(geometryText) == 0 {
 		return HashRegionProposal{}, errors.New("proposal correction requires a name and geometry")
+	}
+	if utf8.RuneCountInString(regionName) > proposalMaxNameRunes {
+		return HashRegionProposal{}, fmt.Errorf("hash region name %q exceeds %d characters", regionName, proposalMaxNameRunes)
 	}
 	if len(geometryText) > proposalMaxGeometryBytes {
 		return HashRegionProposal{}, ErrProposalLimitReached
@@ -1643,6 +1691,17 @@ func (s *Store) ApproveHashRegionProposal(proposalID, expectedRevision, adminID 
 	}
 	if published {
 		return HashRegionProposal{}, ErrProposalNameTaken
+	}
+	// The canonical approved-region capacity is judged inside this same
+	// transaction, against the snapshot that publishes: approval can never
+	// push hash_regions past the editor's max-entries budget, and a refused
+	// approval leaves no definition, decision or event behind.
+	approvedCount, capacityErr := countApprovedRegionsTx(tx)
+	if capacityErr != nil {
+		return HashRegionProposal{}, capacityErr
+	}
+	if approvedCount >= proposalMaxApprovedRegions {
+		return HashRegionProposal{}, ErrProposalApprovedLimitReached
 	}
 	if len(head.ParentName) > 0 {
 		parentReady, parentErr := proposalNameApprovedTx(tx, head.ParentName)

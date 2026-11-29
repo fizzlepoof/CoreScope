@@ -390,7 +390,9 @@ func TestAdminProposalConcurrentEditsConflictInsteadOfLosingWork(t *testing.T) {
 		t.Fatalf("admin correction: want 200, got %d: %s", corrected.Code, corrected.Body.String())
 	}
 	updated := decodeModerationResult(t, corrected)
-	if updated.Revision != revision+1 || updated.ProposalName != "corrected bay" {
+	// PRO-1427 finding 7: corrections go through the canonical '#' name rule,
+	// so the stored/published spelling is normalized, never the raw input.
+	if updated.Revision != revision+1 || updated.ProposalName != "#corrected bay" {
 		_ = revision
 		t.Fatalf("correction must land as a new version: %d %q", updated.Revision, updated.ProposalName)
 	}
@@ -414,7 +416,7 @@ func TestAdminProposalConcurrentEditsConflictInsteadOfLosingWork(t *testing.T) {
 			fresh.Code, fresh.Body.String())
 	}
 	published := decodeModerationResult(t, fresh)
-	if published.ProposalName != "corrected bay" {
+	if published.ProposalName != "#corrected bay" {
 		_ = updated
 		_ = updated
 		_ = published
@@ -520,7 +522,7 @@ func TestAdminProposalCorrectionCreatesNewVersion(t *testing.T) {
 		t.Fatalf("correction on pending thread: want 200, got %d: %s", edited.Code, edited.Body.String())
 	}
 	updated := decodeModerationResult(t, edited)
-	if updated.Revision != seeded.Revision+1 || updated.ProposalName != "renamed bay" {
+	if updated.Revision != seeded.Revision+1 || updated.ProposalName != "#renamed bay" {
 		t.Fatalf("correction must land as a new version, got %q at revision %d",
 			updated.ProposalName, updated.Revision)
 	}

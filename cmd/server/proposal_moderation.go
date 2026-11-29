@@ -281,7 +281,13 @@ func proposalStoreFailure(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if errors.Is(err, admindb.ErrProposalLimitReached) {
+	// A canonical name the ordinary editor would refuse (over the 64-character
+	// rule) is caller input, not a server fault: surface the same refusal.
+	if strings.Contains(err.Error(), "exceeds") && strings.Contains(err.Error(), "characters") {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, admindb.ErrProposalLimitReached) || errors.Is(err, admindb.ErrProposalApprovedLimitReached) {
 		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
 		return
 	}
