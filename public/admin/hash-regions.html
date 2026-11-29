@@ -146,10 +146,15 @@
           <select id="proposal-revise-parent" disabled><option value="">No parent</option></select>
           <label for="proposal-revise-note">Proposal note</label>
           <textarea id="proposal-revise-note" rows="3" maxlength="2000" disabled></textarea>
+          <label for="proposal-revise-geometry">Candidate geometry (GeoJSON Polygon or MultiPolygon)</label>
+          <textarea id="proposal-revise-geometry" rows="6" spellcheck="false" disabled></textarea>
+          <p id="proposal-geometry-status" class="admin-note" role="status" aria-live="polite"></p>
           <button type="button" class="btn-secondary" id="proposal-revise-btn" disabled>Save correction as new version</button>
 
           <h3>Redaction</h3>
           <p class="admin-note">Redaction masks free text permanently and keeps a redaction event. Reasons on redaction events stay visible.</p>
+          <label for="proposal-redact-reason">Redaction reason (required, admin-only history)</label>
+          <input type="text" id="proposal-redact-reason" maxlength="2000" placeholder="Say what was masked and why." disabled>
           <div class="proposal-action-row">
             <button type="button" class="btn-secondary" id="proposal-redact-note-btn" disabled>Redact head note</button>
             <button type="button" class="btn-secondary" id="proposal-event-redact-btn" disabled>Redact selected event</button>

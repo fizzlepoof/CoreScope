@@ -169,7 +169,7 @@
     return generation === currentGeneration && mode === currentMode && text === currentText;
   }
 
-  var PROPOSAL_ACTIONS = ['approve', 'reject', 'reopen', 'revise', 'comment', 'redact'];
+  var PROPOSAL_ACTIONS = ['approve', 'reject', 'reopen', 'revise', 'comment', 'redact', 'redact-event'];
 
   function proposalQueueSummary(queue) {
     queue = queue || {};
@@ -296,8 +296,11 @@
   var proposalReviseName = document.getElementById('proposal-revise-name');
   var proposalReviseParent = document.getElementById('proposal-revise-parent');
   var proposalReviseNote = document.getElementById('proposal-revise-note');
+  var proposalReviseGeometry = document.getElementById('proposal-revise-geometry');
+  var proposalGeometryStatus = document.getElementById('proposal-geometry-status');
   var proposalReviseBtn = document.getElementById('proposal-revise-btn');
   var proposalRedactNoteBtn = document.getElementById('proposal-redact-note-btn');
+  var proposalRedactReason = document.getElementById('proposal-redact-reason');
   var proposalEventRedactBtn = document.getElementById('proposal-event-redact-btn');
   var proposalDecisionStatus = document.getElementById('proposal-decision-status');
   var proposalCommentForm = document.getElementById('proposal-comment-form');
@@ -981,7 +984,28 @@
     proposalReviseName.disabled = !enabled;
     proposalReviseParent.disabled = !enabled;
     proposalReviseNote.disabled = !enabled;
+    proposalReviseGeometry.disabled = !enabled;
+    proposalRedactReason.disabled = !enabled;
     if (!enabled) proposalEventRedactBtn.disabled = true;
+  }
+
+  // proposalCorrectionGeometry reads the review form's geometry control. The
+  // field is pre-filled with the stored candidate when a thread is selected,
+  // so an untouched field still submits the boundary under review, and a real
+  // edit becomes the corrected geometry instead of a stale resubmission. A
+  // malformed or non-polygon document never reaches the server: it is refused
+  // here with a visible status, exactly like the editor's GeoJSON import.
+  function proposalCorrectionGeometry() {
+    var text = String(proposalReviseGeometry.value || '').trim();
+    if (!text) return Promise.resolve(null);
+    try {
+      var geometry = core.parseEditableGeoJSON(text);
+      proposalGeometryStatus.textContent = '';
+      return Promise.resolve(geometry);
+    } catch (error) {
+      proposalGeometryStatus.textContent = 'Geometry correction refused: ' + (error.message || String(error));
+      return Promise.reject(error);
+    }
   }
 
   function selectProposalThread(proposal) {
@@ -998,6 +1022,9 @@
       });
     }
     proposalReviseNote.value = core.proposalDisplayNote(proposal);
+    proposalReviseGeometry.value = String(proposal.geometryJson || '');
+    proposalGeometryStatus.textContent = '';
+    proposalRedactReason.value = '';
     proposalRejectReason.value = '';
     proposalCommentInput.value = '';
     setProposalControlsEnabled(true);
@@ -1257,26 +1284,41 @@
     postModerationAction('reject', { reason: reason }).then(function () { proposalRejectReason.value = ''; });
   });
   proposalReviseBtn.addEventListener('click', function () {
-    postModerationAction('revise', {
-      proposalName: core.normalize(proposalReviseName.value),
-      parentName: proposalReviseParent.value || '',
-      note: String(proposalReviseNote.value || '').trim(),
-      geometry: selectedProposal && selectedProposal.geometryJson ? JSON.parse(selectedProposal.geometryJson) : null,
+    if (!selectedProposal) return;
+    // The server's revise contract is { name, parentName, note, geometry }.
+    // The old body sent a private "proposalName" alias the handler never read,
+    // and re-sent the stored geometry even after a correction, so Save
+    // correction could never actually correct. Post the real schema, with the
+    // review form's live geometry field as the candidate boundary.
+    proposalCorrectionGeometry().then(function (geometry) {
+      return postModerationAction('revise', {
+        name: core.normalize(proposalReviseName.value),
+        parentName: proposalReviseParent.value || '',
+        note: String(proposalReviseNote.value || '').trim(),
+        geometry: geometry,
+      });
+    }).catch(function (error) {
+      setProposalDecisionStatus('Geometry correction failed: ' + (error.message || String(error)));
     });
   });
-  proposalRedactNoteBtn.addEventListener('click', function () { postModerationAction('redact', {}); });
+  proposalRedactNoteBtn.addEventListener('click', function () {
+    var reason = String(proposalRedactReason.value || '').trim();
+    if (!reason) {
+      setProposalDecisionStatus('Redaction requires an administrator-written reason.');
+      return;
+    }
+    postModerationAction('redact', { reason: reason });
+  });
   proposalEventRedactBtn.addEventListener('click', function () {
-    if (!selectedEvent) return;
-    fetchJSON('/api/admin/proposals/hash-regions/event-redact', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ proposalId: selectedProposal.proposalId, eventId: selectedEvent.eventId }),
-    }).then(function (result) {
-      setProposalDecisionStatus('Event redacted at revision ' + Number(result.revision || 0) + '.');
-      return loadProposalHistory(selectedProposal.proposalId);
-    }).catch(function (error) {
-      setProposalDecisionStatus('Redaction failed: ' + (error.message || String(error)));
-    });
+    if (!selectedProposal || !selectedEvent) return;
+    var reason = String(proposalRedactReason.value || '').trim();
+    if (!reason) {
+      setProposalDecisionStatus('Redaction requires an administrator-written reason.');
+      return;
+    }
+    // /redact-event is the registered route (routes.go); the old
+    // /event-redact path did not exist server-side.
+    postModerationAction('redact-event', { eventId: selectedEvent.eventId, reason: reason });
   });
   proposalCommentForm.addEventListener('submit', function (event) {
     event.preventDefault();
