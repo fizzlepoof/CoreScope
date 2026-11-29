@@ -650,17 +650,26 @@ func TestDistinctSubmissionsShareOneKeyArePayloadBound(t *testing.T) {
 		t.Fatalf("two distinct submissions must both be pending: got=%d", pendingCount(t, store))
 	}
 
-	// A private admin rename of the original thread must never leak through
-	// a public payload-bound replay of the submitted candidate.
+	// A private admin rename/reparent/revision of the FIRST thread must never
+	// leak through a public replay of that very proposal's ORIGINAL submitted
+	// payload and key. The visitor re-presents exactly what it submitted; the
+	// acknowledgement must be the stable submission record for that thread —
+	// its submitted name and first revision — never the mutable private
+	// moderation head, and it must not mint a third thread. (Finding 1: the
+	// live-head payload match returns nothing after a private revision, so a
+	// naive replay collides on the pending-name rule or mints a duplicate.)
 	if _, err := store.ReviseHashRegionProposal(first.ProposalID, 1, "#renamed-first", "#parent-region", "admin correction", proposalGeometry, 7, "admin-one"); err != nil {
 		t.Fatalf("admin revise: %v", err)
 	}
 	replay, err := store.RecordHashRegionProposal("#browser-first", "#parent-region", proposalNote, proposalGeometry, "shared-session-key")
 	if err != nil {
-		t.Fatalf("replay after admin revision: %v", err)
+		t.Fatalf("replay of the privately-revised thread's original payload must be acknowledged, not rejected: %v", err)
+	}
+	if replay.ProposalID != first.ProposalID {
+		t.Fatalf("original-payload replay minted a new thread instead of reusing the submitted one: got id=%d want id=%d", replay.ProposalID, first.ProposalID)
 	}
 	if replay.ProposalName != "#browser-first" || replay.Revision != 1 {
-		t.Fatalf("public replay leaked private moderation state: got name=%s revision=%d", replay.ProposalName, replay.Revision)
+		t.Fatalf("public replay leaked private moderation state: got name=%s revision=%d want #browser-first revision 1", replay.ProposalName, replay.Revision)
 	}
 	if pendingCount(t, store) != 2 {
 		t.Fatalf("replay minted or dropped a thread: got=%d", pendingCount(t, store))
