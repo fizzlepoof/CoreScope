@@ -69,6 +69,12 @@ assert.match(adminJS, /proposalEventTombstone\(/, 'history rows display redactio
 assert.match(adminJS, /expectedRevision/, 'moderation writes carry the revision the admin read so concurrent edits conflict instead of overwrite');
 assert.match(adminJS, /proposalDecisionText\(/, 'decisions confirm the settled thread state');
 assert.doesNotMatch(adminJS, /window\.location[\s\S]{0,40}proposal-queue/, 'the private queue never navigates away on reload failure');
+// PRO-1427 findings 3 & 4 static guards: the correction/redaction surface
+// must speak the registered server contract (behavioral proof runs below).
+assert.match(adminHTML, /id="proposal-revise-geometry"/, 'the review form exposes a proposal geometry correction control');
+assert.match(adminHTML, /id="proposal-redact-reason"/, 'redaction exposes a required reason field');
+assert.doesNotMatch(adminJS, /\/api\/admin\/proposals\/hash-regions\/event-redact/, 'no handler calls the unregistered /event-redact path');
+assert.match(core.proposalActionPath('redact-event'), /\/redact-event$/, 'the validated action map resolves event redaction to the registered route');
 console.log('admin hash-region proposal queue, discussion, and history UI contracts hold');
 
 // ── PRO-1427 findings 3 & 4: the registered admin correction/redaction
