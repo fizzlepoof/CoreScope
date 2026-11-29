@@ -1634,13 +1634,13 @@ admin_snapshot_run() {
 }
 
 backup_admin_state() (
-  local archive="$1" containers data_dir stage rc
+  local archive="$1" containers data_dir stage digest actual
   if admin_state_paths_exist "$archive" || [ -e "$archive/admin.db.sha256" ] || [ -L "$archive/admin.db.sha256" ]; then
     err "Backup destination already contains admin state; choose a new directory"
     return 1
   fi
   containers=$(docker ps --filter name=corescope-prod --format '{{.Names}}') || return 1
-  local -a runner
+  local -a runner status
   if [[ $'\n'$containers$'\n' = *$'\ncorescope-prod\n'* ]]; then
     runner=(docker exec corescope-prod sh)
   elif admin_state_paths_exist "$PROD_DATA"; then
@@ -1656,7 +1656,8 @@ backup_admin_state() (
   umask 077
   stage=$(mktemp -d "$archive/.admin-backup.XXXXXX") || return 1
   trap 'rm -rf -- "$stage"' EXIT
-  rc=0
+  # Check the statuses of both the Docker command and the receiving pipe.
+  set +e
   "${runner[@]}" -c '
     set -eu
     db=$1
@@ -1670,20 +1671,33 @@ backup_admin_state() (
     tmp=$(mktemp -d)
     trap '\''rm -rf "$tmp"'\'' EXIT
     cd "$tmp"
-    sqlite3 -batch -bail -readonly "$db" ".timeout 5000" ".backup admin.db"
-    [ "$(sqlite3 -batch -bail admin.db "PRAGMA journal_mode=DELETE;")" = delete ]
-    [ "$(sqlite3 -batch -bail -readonly admin.db "$2")" = "$(printf "delete\n7\nok")" ]
+    sqlite3 -init /dev/null -batch -bail -readonly "$db" ".timeout 5000" ".backup admin.db"
+    [ "$(sqlite3 -init /dev/null -batch -bail admin.db "PRAGMA journal_mode=DELETE;")" = delete ]
+    [ "$(sqlite3 -init /dev/null -batch -bail -readonly admin.db "$2")" = "$(printf "delete\n7\nok")" ]
+    digest=$(sha256sum < admin.db)
+    printf "%s\n" "${digest%% *}"
     cat admin.db
-  ' sh /app/data/admin.db "$ADMIN_SNAPSHOT_CHECK" > "$stage/admin.db" || rc=$?
-  if [ "$rc" = 44 ] && ! admin_state_paths_exist "$PROD_DATA"; then
+  ' sh /app/data/admin.db "$ADMIN_SNAPSHOT_CHECK" | {
+    if IFS= read -r digest; then
+      printf '%s\n' "$digest" > "$stage/admin.db.sha256" && cat > "$stage/admin.db"
+    fi
+  }
+  status=("${PIPESTATUS[@]}")
+  set -e
+  if [ "${status[0]}" = 44 ] && ! admin_state_paths_exist "$PROD_DATA"; then
     warn "Admin state admin.db not found in container — proposal history NOT backed up"
     return 0
   fi
-  if [ "$rc" != 0 ] || [ ! -s "$stage/admin.db" ]; then
+  if [ "${status[0]}" != 0 ] || [ "${status[1]}" != 0 ] || [ ! -s "$stage/admin.db" ]; then
     err "Could not create a verified admin.db snapshot; backup incomplete"
     return 1
   fi
-  admin_snapshot_digest "$stage/admin.db" > "$stage/admin.db.sha256" || return 1
+  digest=$(< "$stage/admin.db.sha256") || return 1
+  actual=$(admin_snapshot_digest "$stage/admin.db") || return 1
+  if [[ ! "$digest" =~ ^[0-9a-f]{64}$ || "$digest" != "$actual" ]]; then
+    err "Admin snapshot transfer failed its checksum; backup incomplete"
+    return 1
+  fi
   ln "$stage/admin.db" "$archive/" || return 1
   if ! ln "$stage/admin.db.sha256" "$archive/"; then
     rm -f -- "$archive/admin.db"
@@ -1769,8 +1783,10 @@ stage_admin_recovery() {
     tmp=$(mktemp -d)
     trap '\''rm -rf "$tmp"'\'' EXIT
     cat > "$tmp/admin.db"
-    [ "$(sqlite3 -batch -bail -readonly "$tmp/admin.db" "$1")" = "$(printf "delete\n7\nok")" ]
-  ' sh "$ADMIN_SNAPSHOT_CHECK" < "$stage/admin.db"
+    digest=$(sha256sum < "$tmp/admin.db")
+    [ "${digest%% *}" = "$2" ]
+    [ "$(sqlite3 -init /dev/null -batch -bail -readonly "$tmp/admin.db" "$1")" = "$(printf "delete\n7\nok")" ]
+  ' sh "$ADMIN_SNAPSHOT_CHECK" "$expected" < "$stage/admin.db"
 }
 
 cmd_restore() (
