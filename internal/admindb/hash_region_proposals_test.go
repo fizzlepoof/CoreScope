@@ -22,6 +22,55 @@ const (
 	visitorToken      = "visitor-submission-token"
 )
 
+func TestRedactedOldSubmissionDoesNotHideReplacementReceipt(t *testing.T) {
+	store := openTestStore(t)
+	seedApprovedRegion(t, store)
+	record := func(note string) (HashRegionProposal, error) {
+		return store.RecordPublicHashRegionProposal("#visitor-region", "#parent-region", note, proposalGeometry, visitorToken)
+	}
+	old, err := record("original fixture note")
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := store.ListHashRegionProposalEvents(old.ProposalID, 10, 0)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("original event: %+v %v", events, err)
+	}
+	if _, err := store.RejectHashRegionProposal(old.ProposalID, old.Revision, rejectionReason, 7, "fixture admin"); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := record("replacement fixture note")
+	if err != nil || replacement.ProposalID == old.ProposalID {
+		t.Fatalf("replacement must have a separate receipt: %+v %v", replacement, err)
+	}
+	if err := store.RedactHashRegionProposalEvent(events[0].ProposalEventID, "fixture redaction", 7, "fixture admin"); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := record("replacement fixture note")
+	if err != nil || retry != replacement {
+		t.Errorf("replacement retry must retain its complete original receipt: %+v want %+v, err %v", retry, replacement, err)
+	}
+	for _, note := range []string{"original fixture note", "unmatched fixture note"} {
+		if _, err := record(note); !errors.Is(err, ErrProposalRetryUnverifiable) {
+			t.Errorf("unverifiable retry must conflict: %v", err)
+		}
+	}
+	count, err := store.CountHashRegionProposals()
+	if err != nil || count != 2 {
+		t.Fatalf("retries must not create threads: %d %v", count, err)
+	}
+	for _, id := range []int64{old.ProposalID, replacement.ProposalID} {
+		events, err := store.CountHashRegionProposalEvents(id)
+		want := int64(1)
+		if id == old.ProposalID {
+			want = 3
+		}
+		if err != nil || events != want {
+			t.Errorf("retries must not add events to %d: %d %v", id, events, err)
+		}
+	}
+}
+
 // seedApprovedRegion writes the approved set a visitor proposal is reviewed
 // against: one sibling name plus the parent a child may select.
 func seedApprovedRegion(t *testing.T, store *Store) {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gorilla/mux"
 	"github.com/meshcore-analyzer/admindb"
 )
 
@@ -105,6 +106,56 @@ func TestUnwrapPublicGeoJSONFeatureCollectionMergesMultipleMembers(t *testing.T)
 	}
 	if !strings.HasPrefix(merged.GeometryJSON, "{\"type\":\"MultiPolygon\"") {
 		t.Errorf("two members must merge into MultiPolygon, got %q", merged.GeometryJSON)
+	}
+}
+
+func TestPublicProposalCollectionRejectsEmptyMultiPolygonMembers(t *testing.T) {
+	for _, coordinates := range []string{"null", "[]"} {
+		t.Run(coordinates, func(t *testing.T) {
+			srv := newTestAdminServer(t)
+			srvWithRouter := NewServer(setupTestDB(t), &Config{}, NewHub())
+			srvWithRouter.admin = srv.admin
+			router := mux.NewRouter()
+			srvWithRouter.RegisterRoutes(router)
+			collection := `{"type":"FeatureCollection","features":[{"type":"Feature","geometry":` +
+				barePolygonA() + `},{"type":"Feature","geometry":{"type":"MultiPolygon","coordinates":` + coordinates + `}}]}`
+			if _, err := validatePublicProposalGeometry(json.RawMessage(collection)); err == nil {
+				t.Error("preview validation accepted an empty MultiPolygon member")
+			}
+			payload := `{"name":"fixture bay","geometry":` + collection + `,"submissionKey":"fixture-key"}`
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/proposals/hash-regions", strings.NewReader(payload)))
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("registered submission: want 400, got %d: %s", w.Code, w.Body.String())
+			}
+			count, err := srv.admin.CountHashRegionProposals()
+			if err != nil || count != 0 {
+				t.Errorf("invalid submission must not create a thread: %d %v", count, err)
+			}
+		})
+	}
+}
+
+func TestPublicProposalCollectionAcceptsValidMultiPolygonMember(t *testing.T) {
+	srv := newTestAdminServer(t)
+	srvWithRouter := NewServer(setupTestDB(t), &Config{}, NewHub())
+	srvWithRouter.admin = srv.admin
+	router := mux.NewRouter()
+	srvWithRouter.RegisterRoutes(router)
+	collection := `{"type":"FeatureCollection","features":[{"type":"Feature","geometry":` +
+		barePolygonA() + `},{"type":"Feature","geometry":{"type":"MultiPolygon","coordinates":[` + polygonRingB() + `]}}]}`
+	if _, err := validatePublicProposalGeometry(json.RawMessage(collection)); err != nil {
+		t.Fatalf("preview validation rejected a valid collection: %v", err)
+	}
+	payload := `{"name":"fixture bay","geometry":` + collection + `,"submissionKey":"fixture-key"}`
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/proposals/hash-regions", strings.NewReader(payload)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "approval is pending") {
+		t.Fatalf("registered submission confirmation: %d %s", w.Code, w.Body.String())
+	}
+	count, err := srv.admin.CountHashRegionProposals()
+	if err != nil || count != 1 {
+		t.Fatalf("valid submission must create one thread: %d %v", count, err)
 	}
 }
 
