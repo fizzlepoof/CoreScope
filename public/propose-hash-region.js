@@ -501,7 +501,7 @@
       name ? String(name.value || '') : '',
       proposalParentValue(),
       note ? String(note.value || '') : '',
-      String(paste ? paste.value || '' : '').trim() || String(proposalUploadText || '').trim(),
+      trim(paste ? paste.value : '') || (countyModeOn && countySelection.length ? '' : trim(proposalUploadText)),
       countyModeOn ? 'counties' : '',
       countyModeOn ? countySelectionKey() : '',
     ]);
@@ -609,6 +609,16 @@
     });
   }
 
+  function uploadIsFallback() {
+    return Boolean(trim(element('propose-paste').value) || (countyModeOn && countySelection.length));
+  }
+
+  function reportFallbackUpload(message) {
+    if (!proposalLiveSubmissionSnapshot && !element('propose-confirmation').textContent) {
+      element('propose-status').textContent = message;
+    }
+  }
+
   function wireProposalFileInput() {
     var chooser = element('propose-file');
     if (!chooser) return;
@@ -616,7 +626,7 @@
       var files = (event.target && event.target.files) || chooser.files;
       var readSeq = ++proposalUploadReadSeq;
       proposalUploadText = '';
-      invalidateReviewedProposal();
+      if (!uploadIsFallback()) invalidateReviewedProposal();
       if (!files || !files.length) return;
       var mountGeneration = loadGeneration;
       var reader = new FileReader();
@@ -626,17 +636,15 @@
         var liveFiles = (event.target && event.target.files) || chooser.files;
         if (!liveFiles || liveFiles[0] !== files[0]) return;
         proposalUploadText = String(reader.result == null ? '' : reader.result);
-        invalidateReviewedProposal();
         if (String(element('propose-paste').value || '').trim()) {
-          element('propose-status').textContent =
-            'The pasted GeoJSON stays the candidate: clear it to use another input.';
+          reportFallbackUpload('The pasted GeoJSON stays the candidate: clear it to use another input.');
           return;
         }
         if (countyModeOn && countySelection.length) {
-          element('propose-status').textContent =
-            'The county selection stays the active candidate: clear it to use the uploaded file instead (inputs are not merged).';
+          reportFallbackUpload('The county selection stays the active candidate: clear it to use the uploaded file instead (inputs are not merged).');
           return;
         }
+        invalidateReviewedProposal();
         reviewProposal();
       };
       reader.onerror = function () {
@@ -644,6 +652,10 @@
         var liveFilesErr = (event.target && event.target.files) || chooser.files;
         if (!liveFilesErr || liveFilesErr[0] !== files[0]) return;
         proposalUploadText = '';
+        if (uploadIsFallback()) {
+          reportFallbackUpload('The fallback file could not be read. The current candidate is unchanged.');
+          return;
+        }
         invalidateReviewedProposal();
         element('propose-status').textContent = 'The selected file could not be read. Paste GeoJSON instead.';
       };
