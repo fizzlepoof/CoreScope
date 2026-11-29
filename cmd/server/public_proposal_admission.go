@@ -56,7 +56,13 @@ func (s *Server) resetPublicProposalAdmission() {
 // oldest-first eviction at the table cap.
 func (s *Server) publicProposalAdmit(r *http.Request) bool {
 	now := time.Now()
-	sourceKey := publicProposalSourceKey(r)
+	// Use the same ingress trust policy as WebSocket admission, including
+	// bundled loopback Caddy. Without a hub policy, trust only the peer address.
+	var trusted trustedProxySet
+	if s.hub != nil {
+		trusted = s.hub.trustedProxySnapshot()
+	}
+	sourceKey := publicProposalSourceKey(r, trusted)
 
 	admission := &s.publicProposalAdmission
 	admission.mu.Lock()
@@ -102,21 +108,14 @@ func oldestPublicProposalAdmission(entries map[string]publicProposalAdmissionEnt
 	return oldestKey, oldest
 }
 
-// publicProposalSourceKey derives the minimal short-lived source identity: a
-// coarse network class from the request peer address plus a User-Agent
-// bucket. Unparseable or loopback addresses share one explicit bucket so
-// in-process tests (httptest 127.0.0.1) all exercise the same window, while
-// real deployments key on public coarse classes only.
-func publicProposalSourceKey(r *http.Request) string {
+// publicProposalSourceKey keeps only a coarse network class and User-Agent
+// bucket. The shared resolver ignores forwarding from untrusted peers and
+// falls back to the peer when the forwarding chain is missing or malformed.
+func publicProposalSourceKey(r *http.Request, trusted trustedProxySet) string {
 	class := "unknown"
-	if host, _, splitErr := net.SplitHostPort(r.RemoteAddr); splitErr == nil {
-		if ip := net.ParseIP(host); ip != nil {
-			if mask, ok := publicProposalNetworkMask(ip); ok {
-				if network := ip.Mask(mask); network != nil {
-					class = network.String()
-				}
-			}
-		}
+	ip := net.ParseIP(webSocketRemoteIP(r, trusted))
+	if mask, ok := publicProposalNetworkMask(ip); ok {
+		class = ip.Mask(mask).String()
 	}
 	bucket := "other"
 	agent := r.UserAgent()
