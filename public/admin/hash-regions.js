@@ -957,6 +957,19 @@
 
   var proposalQueueWindow = { status: 'pending', shown: 0 };
   var proposalQueueGeneration = 0;
+  // Keep only bounded, revision-only acknowledgements; never retain masked note
+  // text. These protect still-visible queue cards and delayed queue snapshots.
+  var confirmedHeadRedactions = new Map();
+
+  function reconcileConfirmedHead(proposal) {
+    var confirmedRevision = confirmedHeadRedactions.get(proposal.proposalId);
+    if (confirmedRevision == null) return proposal;
+    if (Number(proposal.revision) > confirmedRevision) {
+      confirmedHeadRedactions.delete(proposal.proposalId);
+      return proposal;
+    }
+    return Object.assign({}, proposal, { revision: confirmedRevision, note: '', noteRedacted: true });
+  }
 
   function loadProposalQueue() {
     var status = proposalQueueFilter && proposalQueueFilter.value ? proposalQueueFilter.value : 'pending';
@@ -968,6 +981,7 @@
       proposalQueueWindow.shown = (queue.proposals || []).length;
       proposalQueueStatus.textContent = core.proposalQueueSummary(queue);
       approvedBoundaries = queue.approved || [];
+      queue.proposals = (queue.proposals || []).map(reconcileConfirmedHead);
       renderProposalRows(queue);
       if (proposalQueueMoreBtn) {
         proposalQueueMoreBtn.hidden = !core.proposalQueueHasMore(queue);
@@ -1115,6 +1129,7 @@
   }
 
   function selectProposalThread(proposal) {
+    proposal = reconcileConfirmedHead(proposal);
     // Object identity retires the previous view, even when reopening the same thread.
     var review = { proposal: proposal, page: null, historyRequest: null, retryOffset: null, event: null, writing: false };
     proposalReview = review;
@@ -1257,6 +1272,13 @@
       body: JSON.stringify(body),
     }, ownsView).then(function (result) {
       var history;
+      if (action === 'redact' && result.proposalId === body.proposalId &&
+        Number(result.revision) === body.expectedRevision + 1) {
+        confirmedHeadRedactions.set(body.proposalId, Number(result.revision));
+        if (confirmedHeadRedactions.size > 200) {
+          confirmedHeadRedactions.delete(confirmedHeadRedactions.keys().next().value);
+        }
+      }
       if (ownsView()) {
         if (draft && draft.value === submittedDraft) draft.value = '';
         setProposalDecisionStatus(result.status ? core.proposalDecisionText(result) : (result.confirmation || 'Moderation saved.'));
@@ -1267,15 +1289,16 @@
         // can outlive the view object that initiated the write, just like an
         // event mask; never overwrite a newer head or another active write.
         var currentHeadReview = proposalReview;
-        if (currentHeadReview && currentHeadReview.proposal.proposalId === body.proposalId &&
-          !currentHeadReview.writing) {
+        if (currentHeadReview && currentHeadReview.proposal.proposalId === body.proposalId) {
           var currentHeadProposal = currentHeadReview.proposal;
-          var headIsNewer = Number(currentHeadProposal.revision) > body.expectedRevision;
-          if (!headIsNewer && Number(currentHeadProposal.revision) === body.expectedRevision) {
+          var headIsNewer = Number(currentHeadProposal.revision) > Number(result.revision);
+          if (!headIsNewer) {
             var maskedHead = Object.assign({}, currentHeadProposal, result, { note: '', noteRedacted: true });
             renderSelectedProposal(currentHeadReview, maskedHead);
           }
-          if (!headIsNewer) setProposalDecisionStatus(result.status ? core.proposalDecisionText(result) : 'Moderation saved.');
+          if (!headIsNewer && !currentHeadReview.writing) {
+            setProposalDecisionStatus(result.status ? core.proposalDecisionText(result) : 'Moderation saved.');
+          }
           var headOffset = currentHeadReview.historyRequest ? currentHeadReview.historyRequest.offset :
             (currentHeadReview.page ? currentHeadReview.page.offset : 0);
           renderProposalHistory(currentHeadReview, []);
@@ -1306,11 +1329,14 @@
         }
       }
       var queue = loadProposalQueue().then(function (page) {
-        if (!ownsView() || !page) return;
+        if (!page) return;
         var fresh = (page.proposals || []).find(function (proposal) {
-          return proposal.proposalId === body.proposalId && proposal.revision >= review.proposal.revision;
+          return proposal.proposalId === body.proposalId;
         });
-        renderSelectedProposal(review, fresh || review.proposal);
+        var selected = proposalReview;
+        if (!fresh || !selected || selected.proposal.proposalId !== body.proposalId ||
+          Number(fresh.revision) < Number(selected.proposal.revision)) return;
+        renderSelectedProposal(selected, reconcileConfirmedHead(fresh));
       });
       return Promise.all([history, queue]);
     }, function (error) {
@@ -1542,6 +1568,7 @@
       fetchJSON(core.proposalQueuePath(status, nextOffset), null, ownsQueuePage).then(function (next) {
         if (!ownsQueuePage()) return;
         (next.proposals || []).forEach(function (thread) {
+          thread = reconcileConfirmedHead(thread);
           var card = document.createElement('article');
           card.className = 'proposal-thread-card' + (thread.status === 'pending' ? '' : ' is-decided');
           var head = document.createElement('div');

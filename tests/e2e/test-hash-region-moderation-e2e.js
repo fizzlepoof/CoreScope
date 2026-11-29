@@ -81,6 +81,12 @@ async function fixture(run) {
         const status = url.searchParams.get('status');
         const proposals = [...heads.values()].filter(proposal => status === 'all' || proposal.status === status)
           .map(proposal => ({ ...proposal }));
+        const gate = gates.get('queue:' + status);
+        if (gate) {
+          gates.delete('queue:' + status);
+          gate.notify();
+          await gate.wait;
+        }
         return send({ proposals, total: proposals.length, pendingCount: [...heads.values()].filter(p => p.status === 'pending').length,
           approved: approvedRegions });
       }
@@ -563,9 +569,15 @@ test('confirmed head redaction scrubs reopened stale cards before a delayed queu
   await response.entered; // server has masked the head and advanced to r2
   await review(page, '#fixture-b');
   await review(page, '#fixture-a'); // its already-rendered queue card still has r1/raw text
+  const queue = h.gate('queue:pending');
+  response.release();
+  await text(page, '#proposal-selected-status', 'revision 2');
+  assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.',
+    'the mask is reconciled before a fresh queue response arrives');
+  await queue.entered;
+  queue.release();
   assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.',
     'reopening from a stale card must not restore confirmed head text');
-  response.release();
   await text(page, '#proposal-selected-status', 'revision 2');
 }));
 
