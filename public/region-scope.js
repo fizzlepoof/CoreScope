@@ -26,9 +26,11 @@
   var URL_NAMES_LIMIT = 256;
   var proposalUploadText = '';
   var proposalFormSessionKey = '';
+  var proposalFormSessionKeyCandidate = '';
   var proposalCandidateLayer = null;
   var reviewedProposalSnapshot = '';
   var proposalLatestRequestId = 0;
+  var proposalLiveSubmissionSnapshot = '';
   var proposalUploadReadSeq = 0;
 
   // Helper-only keys: never consume the shared overlay's `regions` parameter.
@@ -499,6 +501,9 @@
   function reviewProposal() {
     var status = element('region-proposal-preview-status');
     var confirmation = element('region-proposal-confirmation');
+    // A fresh review revokes UI ownership of any in-flight submission: its
+    // late completion must never write into this re-reviewed page state.
+    proposalLiveSubmissionSnapshot = '';
     confirmation.textContent = '';
     var text = proposalInputText();
     if (!text) {
@@ -541,9 +546,12 @@
 
   // Any edit to the candidate fields invalidates the displayed review: the
   // preview and any recorded confirmation must not stay visible for a
-  // different candidate, and Submit must require an explicit re-check.
+  // different candidate, and Submit must require an explicit re-check. An
+  // in-flight submission also loses UI ownership here: its late completion
+  // may no longer mutate page state once the visitor changes the candidate.
   function invalidateReviewedProposal() {
     reviewedProposalSnapshot = '';
+    proposalLiveSubmissionSnapshot = '';
     var hadConfirmation = false;
     var confirmation = element('region-proposal-confirmation');
     if (confirmation && confirmation.textContent) {
@@ -581,34 +589,63 @@
     }
     var payload;
     try {
-      if (!proposalFormSessionKey) proposalFormSessionKey = RegionProposalHelpers.newSubmissionKey();
+      // The idempotency key is bound to the exact canonical candidate. A
+      // retry of the same candidate keeps the same key; a changed candidate
+      // mints a fresh key even while an older POST is still in flight, so a
+      // stale completion can never clear or overwrite the current binding.
+      var candidateJSON = JSON.stringify(view.candidate);
+      if (!proposalFormSessionKey || proposalFormSessionKeyCandidate !== candidateJSON) {
+        proposalFormSessionKey = RegionProposalHelpers.newSubmissionKey();
+        proposalFormSessionKeyCandidate = candidateJSON;
+      }
       payload = RegionProposalHelpers.submissionPayload(view.candidate, proposalFormSessionKey);
     } catch (error) {
       status.textContent = 'Submission refused: ' + error.message;
       return;
     }
     var submittedSnapshot = reviewedProposalSnapshot;
+    var submittedKey = proposalFormSessionKey;
+    var submittedKeyCandidate = proposalFormSessionKeyCandidate;
     reviewedProposalSnapshot = '';
     status.textContent = 'Submitting proposal…';
-    // Ownership is per dispatched request, not per mount: a late completion
-    // for a superseded request must never mutate the current page state, even
-    // within the same mounted instance.
+    // Ownership is per dispatched request AND per submitted candidate
+    // snapshot, not per mount: a late completion for a superseded request or
+    // a re-reviewed/edited candidate must never mutate current page state,
+    // even within the same mounted instance with no newer dispatch. The live
+    // key binding names the CURRENT in-flight candidate, so a distinct
+    // candidate dispatched later (or an accepted success) also revokes this
+    // request's right to write status or confirmation.
     var requestId = ++proposalLatestRequestId;
+    proposalLiveSubmissionSnapshot = submittedSnapshot;
     var mountGeneration = loadGeneration;
     var request = fetch(RegionProposalHelpers.proposalSubmissionEndpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    function completionOwnsPage() {
+      if (mountGeneration !== loadGeneration) return false;
+      if (proposalLatestRequestId !== requestId) return false;
+      if (proposalLiveSubmissionSnapshot !== submittedSnapshot) return false;
+      // The live binding moved to a different candidate (new dispatch or an
+      // accepted success rotated it): this completion no longer owns the page.
+      if (proposalFormSessionKeyCandidate !== submittedKeyCandidate) return false;
+      return true;
+    }
     request.then(function (response) {
       return response.json().catch(function () { return null; }).then(function (body) {
-        if (mountGeneration !== loadGeneration || proposalLatestRequestId !== requestId) return;
+        if (!completionOwnsPage()) return;
+        proposalLiveSubmissionSnapshot = '';
         if (response.ok) {
           // A successful acknowledgement rotates the idempotency key so a
-          // later distinct submission mints its own thread. The acknowledged
-          // snapshot was already cleared at dispatch, so the visitor must
-          // re-check before any further submission.
-          proposalFormSessionKey = '';
+          // later distinct submission mints its own thread. Only the request
+          // that OWNS the current binding may clear it: a stale completion
+          // must leave a newer candidate's key/binding untouched.
+          if (proposalFormSessionKey === submittedKey &&
+              proposalFormSessionKeyCandidate === submittedKeyCandidate) {
+            proposalFormSessionKey = '';
+            proposalFormSessionKeyCandidate = '';
+          }
           confirmation.textContent = RegionProposalHelpers.pendingConfirmationText(body);
           if (body && body.proposalName) {
             confirmation.textContent += ' Recorded as ' + body.proposalName + ' at revision ' +
@@ -622,14 +659,12 @@
         // A failed submission keeps the reviewed snapshot intact so the exact
         // same candidate (same key) can be retried without re-checking.
         if (submittedSnapshot === proposalFormSnapshot()) reviewedProposalSnapshot = submittedSnapshot;
-        // Test seam: surface the live session key after a settled completion.
-        if (typeof window !== 'undefined') window.__proposalSessionKey = proposalFormSessionKey;
         status.textContent = 'Submission failed: ' +
           RegionProposalHelpers.visitorSubmissionError(response.status, message);
       });
     }).catch(function (error) {
-      if (typeof window !== 'undefined') window.__proposalSessionKey = proposalFormSessionKey;
-      if (mountGeneration !== loadGeneration || proposalLatestRequestId !== requestId) return;
+      if (!completionOwnsPage()) return;
+      proposalLiveSubmissionSnapshot = '';
       if (submittedSnapshot === proposalFormSnapshot()) reviewedProposalSnapshot = submittedSnapshot;
       status.textContent = 'Submission failed: ' + RegionProposalHelpers.visitorSubmissionError(0, error.message);
     });
@@ -792,7 +827,7 @@
       if (themeColorHandler) { window.removeEventListener('theme-changed', themeColorHandler); themeColorHandler = null; }
       if (map) { map.remove(); map = null; }
       marker = null; boundaryLayer = null; proposalCandidateLayer = null; rowByName.clear(); colorByName.clear();
-      proposalUploadText = ''; proposalFormSessionKey = '';
+      proposalUploadText = ''; proposalFormSessionKey = ''; proposalFormSessionKeyCandidate = '';
     },
   });
 })();
