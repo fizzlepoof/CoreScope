@@ -2047,6 +2047,19 @@ func (s *Store) ReopenHashRegionProposal(proposalID, expectedRevision, adminID i
 // the same transaction: otherwise the queue would keep showing the leak even
 // though the history no longer does.
 func (s *Store) RedactHashRegionProposalEvent(eventID int64, reason string, adminID int64, adminLabel string) error {
+	return s.redactHashRegionProposalEvent(0, 0, eventID, reason, adminID, adminLabel)
+}
+
+// RedactHashRegionProposalEventScoped binds a moderation request to the
+// selected thread and its current revision within the redaction transaction.
+func (s *Store) RedactHashRegionProposalEventScoped(proposalID, expectedRevision, eventID int64, reason string, adminID int64, adminLabel string) error {
+	if proposalID <= 0 || expectedRevision <= 0 {
+		return ErrProposalMissing
+	}
+	return s.redactHashRegionProposalEvent(proposalID, expectedRevision, eventID, reason, adminID, adminLabel)
+}
+
+func (s *Store) redactHashRegionProposalEvent(proposalID, expectedRevision, eventID int64, reason string, adminID int64, adminLabel string) error {
 	explanation := strings.TrimSpace(reason)
 	if len(explanation) == 0 {
 		return errors.New("redaction requires a reason")
@@ -2059,6 +2072,16 @@ func (s *Store) RedactHashRegionProposalEvent(eventID int64, reason string, admi
 		return fmt.Errorf("begin redaction tx: %w", beginErr)
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once Commit succeeds
+
+	if proposalID != 0 {
+		head, err := readProposalTx(tx, proposalID)
+		if err != nil {
+			return err
+		}
+		if head.Revision != expectedRevision {
+			return ErrProposalStaleRevision
+		}
+	}
 
 	var stillOpen int64
 	markerSQL := "SELECT COALESCE(MAX(id), 0) FROM hash_region_proposal_events WHERE id = ? AND redacted = 0"
@@ -2079,6 +2102,9 @@ func (s *Store) RedactHashRegionProposalEvent(eventID int64, reason string, admi
 			return ErrProposalRedactionTargetMissing
 		}
 		return fmt.Errorf("read redaction target: %w", err)
+	}
+	if proposalID != 0 && targetProposalID != proposalID {
+		return ErrProposalRedactionTargetMissing
 	}
 	now := proposalNowText()
 	maskSQL := "UPDATE hash_region_proposal_events SET redacted = 1, note = '' WHERE id = ?"

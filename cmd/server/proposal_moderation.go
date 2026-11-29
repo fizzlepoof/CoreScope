@@ -643,11 +643,15 @@ func (s *Server) handleAdminProposalEventRedact(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusBadRequest, "eventId must name the recorded row to mask")
 		return
 	}
+	if body.ProposalID <= 0 || body.ExpectedRevision <= 0 {
+		writeError(w, http.StatusBadRequest, "proposalId and expectedRevision are required")
+		return
+	}
 	if !moderationFreeText(body.Reason, proposalReasonMaxRunes, "redaction reason", w) {
 		return
 	}
-	err := s.admin.RedactHashRegionProposalEvent(
-		body.ProposalEventID, body.Reason, moderator.ID, moderator.Username,
+	err := s.admin.RedactHashRegionProposalEventScoped(
+		body.ProposalID, body.ExpectedRevision, body.ProposalEventID, body.Reason, moderator.ID, moderator.Username,
 	)
 	if err != nil {
 		proposalStoreFailure(w, err)
