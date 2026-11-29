@@ -7130,6 +7130,35 @@
       ]
     },
     {
+      "path": "tests/unit/test-hash-region-admin-proposals.js",
+      "suite": "unit",
+      "command": [
+        "node",
+        "tests/unit/test-hash-region-admin-proposals.js"
+      ],
+      "requirements": {
+        "environment": [],
+        "flags": []
+      },
+      "status": "active",
+      "statusEvidence": [
+        {
+          "source": "package.json",
+          "detail": "explicitly listed in the admin hash-region proposal UI test command"
+        },
+        {
+          "source": ".github/workflows/deploy.yml",
+          "detail": "explicit canonical unit step for the admin proposal queue and history UI"
+        }
+      ],
+      "classificationEvidence": [
+        {
+          "source": "tests/unit/test-hash-region-admin-proposals.js",
+          "detail": "isolated Node/source assertions for the private admin proposal queue, discussion, and permanent history UI"
+        }
+      ]
+    },
+    {
       "path": "tests/unit/test-region-visibility.js",
       "suite": "unit",
       "command": [
