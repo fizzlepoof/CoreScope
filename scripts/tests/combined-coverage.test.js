@@ -706,6 +706,7 @@ test('Docker client failure reconciles a delayed owned container before clearing
   const work = path.join(temp, 'work');
   const registry = path.join(temp, 'registry');
   const stopped = path.join(temp, 'stopped');
+  const ready = path.join(temp, 'daemon-ready');
   fs.mkdirSync(fakeBin);
   fs.mkdirSync(work);
   fs.writeFileSync(path.join(fakeBin, 'docker'), [
@@ -716,7 +717,12 @@ test('Docker client failure reconciles a delayed owned container before clearing
     '    while [ "$#" -gt 0 ]; do',
     '      case "$1" in --cidfile) cidfile=$2; shift 2;; --label) label=$2; shift 2;; *) shift;; esac',
     '    done',
-    `    setsid sh -c 'sleep 1.5; printf owned-cid > "$1"; printf "%s" "$2" > "$3"' sh "$cidfile" "$label" "$FAKE_DOCKER_REGISTRY" >/dev/null 2>&1 &`,
+    `    setsid sh -c 'printf ready > "$4"; sleep 1.5; printf owned-cid > "$1"; printf "%s" "$2" > "$3"' sh "$cidfile" "$label" "$FAKE_DOCKER_REGISTRY" "$FAKE_DOCKER_READY" >/dev/null 2>&1 &`,
+    '    ready_attempt=0',
+    '    while [ ! -s "$FAKE_DOCKER_READY" ] && [ "$ready_attempt" -lt 100 ]; do',
+    '      sleep 0.01; ready_attempt=$((ready_attempt + 1))',
+    '    done',
+    '    [ -s "$FAKE_DOCKER_READY" ] || exit 43',
     '    exit 42',
     '    ;;',
     '  ps)',
@@ -747,6 +753,7 @@ test('Docker client failure reconciles a delayed owned container before clearing
       COVERAGE_FORCE_DOCKER: '1',
       FAKE_DOCKER_REGISTRY: registry,
       FAKE_DOCKER_STOPPED: stopped,
+      FAKE_DOCKER_READY: ready,
     });
     assert.strictEqual(result.status, 0, result.stderr || result.stdout);
   } finally {
