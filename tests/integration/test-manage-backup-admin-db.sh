@@ -32,12 +32,16 @@ case "$1" in
     if [ "$1" = -f ]; then shift 2; fi
     printf '%s\n' "$*" >> "$FIXTURE/compose.log"
     case "$*" in
-      'stop prod') exit "${STOP_STATUS:-0}" ;;
-      'up -d prod') exit 0 ;;
+      'stop prod')
+        [ "$STOP_STATUS" = 0 ] || exit "$STOP_STATUS"
+        if [ "$STOP_LEAVES_RUNNING" = no ]; then touch "$FIXTURE/stopped"; fi
+        exit 0
+        ;;
+      'up -d prod') rm -f "$FIXTURE/stopped"; exit 0 ;;
     esac
     ;;
   ps)
-    if [ "$RUNNING" = yes ]; then printf 'corescope-prod\n'; fi
+    if [ "$RUNNING" = yes ] && [ ! -e "$FIXTURE/stopped" ]; then printf 'corescope-prod\n'; fi
     exit 0
     ;;
   cp)
@@ -103,16 +107,19 @@ fixture() {
   container_data="$prod"
   running=yes
   stop_status=0
+  stop_leaves_running=no
   checkpoint=no
   mkdir -p "$prod" "$root/work"
   printf 'synthetic current packet data\n' > "$prod/meshcore.db"
+  printf '{}\n' > "$prod/config.json"
 }
 
 manage() (
   cd "$root/work"
   exec env -i PATH="$scratch/bin:$PATH" HOME="$root" TMPDIR="$scratch" \
     FIXTURE="$root" PROD_DATA_DIR="$prod" CONTAINER_DATA="$container_data" \
-    RUNNING="$running" STOP_STATUS="$stop_status" CHECKPOINT_ON_COPY="$checkpoint" \
+    RUNNING="$running" STOP_STATUS="$stop_status" STOP_LEAVES_RUNNING="$stop_leaves_running" \
+    CHECKPOINT_ON_COPY="$checkpoint" \
     REAL_CP="$real_cp" MQTT_BROKER=mqtts://broker.example:8883 \
     bash "$manage_sh" "$@"
 )
@@ -208,9 +215,144 @@ backup_warns_when_admin_is_absent() {
   grep -q 'admin.db not found' "$root/result" && [ ! -e "$root/archive/admin.db" ]
 }
 
+packet_archive() {
+  mkdir -p "$root/archive" || return 1
+  printf 'synthetic archive packet data\n' > "$root/archive/meshcore.db"
+}
+
+recoverable_archive() {
+  wal_writer || return 1
+  manage backup "$root/archive" > "$root/backup.log" 2>&1 || return 1
+  kill "$writer_pid" && { wait "$writer_pid" 2>/dev/null || :; } || return 1
+  writer_pid=
+  # Simulate total admin state loss only in this disposable fixture.
+  rm -- "$prod/admin.db" "$prod/admin.db-wal" "$prod/admin.db-shm" || return 1
+  packet_archive
+}
+
+restore() { printf 'y\n' | manage restore "$root/archive" "$@" > "$root/result" 2>&1; }
+
+packet_state_is_unchanged() {
+  [ "$(< "$prod/meshcore.db")" = 'synthetic current packet data' ]
+}
+
+restore_recovers_verified_history_into_clean_directory() {
+  fixture recover
+  recoverable_archive || return 1
+  restore --recover-admin || { cat "$root/result" >&2; return 1; }
+  cmp -s "$root/archive/admin.db" "$prod/admin.db" || return 1
+  [ "$("$sqlite" -readonly "$prod/admin.db" 'SELECT note FROM hash_region_proposal_events;')" = 'committed in WAL' ] &&
+    [ "$(< "$prod/meshcore.db")" = 'synthetic archive packet data' ] &&
+    [ "$(< "$root/compose.log")" = $'stop prod\nup -d prod' ]
+}
+
+restore_does_not_undo_newer_redaction() {
+  fixture redacted
+  recoverable_archive || return 1
+  cp "$root/archive/admin.db" "$prod/admin.db" || return 1
+  "$sqlite" "$prod/admin.db" <<'SQL' || return 1
+UPDATE hash_region_proposals SET note='', note_redacted=1;
+UPDATE hash_region_proposal_events SET note='', redacted=1;
+INSERT INTO hash_region_proposal_events (proposal_id,revision,kind,actor_type,redaction_target,created_at)
+VALUES (1,1,'redaction','admin',1,'fixture');
+SQL
+  if restore --recover-admin; then
+    echo 'explicit recovery overwrote an existing admin database' >&2
+    return 1
+  fi
+  [ ! -e "$root/compose.log" ] && packet_state_is_unchanged || return 1
+  restore || { cat "$root/result" >&2; return 1; }
+  grep -q 'leaving current admin state unchanged' "$root/result" &&
+    [ "$("$sqlite" -readonly "$prod/admin.db" 'SELECT note_redacted FROM hash_region_proposals; SELECT kind,redacted,note FROM hash_region_proposal_events ORDER BY id;')" = $'1\nsubmitted|1|\nredaction|0|' ] &&
+    [ "$(< "$prod/meshcore.db")" = 'synthetic archive packet data' ]
+}
+
+restore_rejects_unverified_legacy_admin_copy() {
+  fixture legacy-admin
+  recoverable_archive || return 1
+  rm "$root/archive/admin.db.sha256" || return 1
+  if restore --recover-admin; then
+    echo 'recovery accepted admin state with no snapshot checksum' >&2
+    return 1
+  fi
+  [ ! -e "$root/compose.log" ] && [ ! -e "$prod/admin.db" ] && packet_state_is_unchanged
+}
+
+restore_validates_sqlite_before_stop_or_overwrite() {
+  fixture corrupt
+  packet_archive || return 1
+  printf 'not a database\n' > "$root/archive/admin.db"
+  # A matching digest is not sufficient: SQLite must verify it independently.
+  "$python" - "$root/archive/admin.db" <<'PY' > "$root/archive/admin.db.sha256" || return 1
+import hashlib, pathlib, sys
+print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())
+PY
+  if restore --recover-admin; then
+    echo 'recovery accepted a non-SQLite admin database with a matching checksum' >&2
+    return 1
+  fi
+  [ "$(< "$root/transport.log")" = run ] && [ ! -e "$root/compose.log" ] &&
+    [ ! -e "$prod/admin.db" ] && [ ! -e "$root/work/backups" ] && packet_state_is_unchanged
+}
+
+restore_aborts_if_stop_fails() {
+  fixture stop-error
+  recoverable_archive || return 1
+  stop_status=7
+  if restore --recover-admin; then
+    echo 'restore succeeded despite failed production stop' >&2
+    return 1
+  fi
+  [ "$(< "$root/compose.log")" = 'stop prod' ] && [ ! -e "$prod/admin.db" ] && packet_state_is_unchanged
+}
+
+restore_aborts_if_prod_is_still_running() {
+  fixture still-running
+  recoverable_archive || return 1
+  stop_leaves_running=yes
+  if restore --recover-admin; then
+    echo 'restore succeeded with production still running' >&2
+    return 1
+  fi
+  [ "$(< "$root/compose.log")" = 'stop prod' ] && [ ! -e "$prod/admin.db" ] && packet_state_is_unchanged
+}
+
+restore_rejects_existing_admin_sidecars() {
+  fixture orphaned-target
+  recoverable_archive || return 1
+  printf 'synthetic retained sidecar\n' > "$prod/admin.db-wal"
+  if restore --recover-admin; then
+    echo 'restore overwrote an existing admin sidecar' >&2
+    return 1
+  fi
+  [ ! -e "$root/compose.log" ] && [ ! -e "$prod/admin.db" ] &&
+    [ "$(< "$prod/admin.db-wal")" = 'synthetic retained sidecar' ] && packet_state_is_unchanged
+}
+
+restore_supports_archive_without_admin_state() {
+  fixture legacy-no-admin
+  recoverable_archive || return 1
+  mv "$root/archive/admin.db" "$prod/admin.db" || return 1
+  rm "$root/archive/admin.db.sha256" || return 1
+  cp "$prod/admin.db" "$root/before.db" || return 1
+  if restore --recover-admin; then return 1; fi
+  [ ! -e "$root/compose.log" ] && packet_state_is_unchanged || return 1
+  restore || { cat "$root/result" >&2; return 1; }
+  cmp -s "$root/before.db" "$prod/admin.db" && grep -q 'Backup has no admin.db' "$root/result" &&
+    [ "$(< "$prod/meshcore.db")" = 'synthetic archive packet data' ]
+}
+
 run backup_survives_checkpoint_between_raw_copies
 run backup_includes_container_only_wal
 run backup_verifies_admin_schema
 run backup_offline_reads_retained_wal
 run backup_warns_when_admin_is_absent
+run restore_recovers_verified_history_into_clean_directory
+run restore_does_not_undo_newer_redaction
+run restore_rejects_unverified_legacy_admin_copy
+run restore_validates_sqlite_before_stop_or_overwrite
+run restore_aborts_if_stop_fails
+run restore_aborts_if_prod_is_still_running
+run restore_rejects_existing_admin_sidecars
+run restore_supports_archive_without_admin_state
 [ "$failures" = 0 ] || exit 1
