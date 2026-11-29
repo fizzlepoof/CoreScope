@@ -75,6 +75,8 @@ const denseRing = Array.from({ length: 2100 }, (_, i) => [Math.cos(i / 2100 * 2 
 denseRing.push(denseRing[0]);
 
 const invalidPreviews = [
+  ['nested Feature wrapper', feature(feature(member)), /Polygon or MultiPolygon/i],
+  ['nested Feature wrapper in non-overlapping collection', collection(feature(feature(member)), feature(polygon(rectangle(4, 0, 6, 1)))), /Polygon or MultiPolygon/i],
   ['mixed collection', collection(feature(member), feature({ type: 'Point', coordinates: [0, 0] })), /Polygon or MultiPolygon/i],
   ['missing Feature geometry', collection(feature(member), feature(null)), /include geometry/i],
   ['null ordinate', polygon([[0, 0], [1, 0, null], [1, 1], [0, 0]]), /ordinat.*number/i],
