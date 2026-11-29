@@ -492,6 +492,43 @@ function caseOf(name, fn) { TESTS.push([name, fn]); }
     });
   });
 
+  [false, true].forEach(function (networkFailure) {
+    [false, true].forEach(function (fileFailure) {
+      caseOf((networkFailure ? 'network' : 'HTTP') + ' submission failure survives a late fallback file ' + (fileFailure ? 'error' : 'read'), async function () {
+        var sb = buildSandbox();
+        var reader;
+        sb.ctx.FileReader = function () {
+          reader = this;
+          this.readAsText = function () {};
+        };
+        sb.init();
+        sb.dom.get('propose-paste').value = POLY_A;
+        sb.dom.get('propose-name').value = 'pasted region';
+        sb.dom.get('propose-file').files = [{ name: 'fallback.geojson' }];
+        sb.change('propose-file');
+        var post = sb.armPost();
+        await captureReviewed(sb);
+        sb.click('propose-submit');
+        sb.assertArmed(0, post);
+        if (networkFailure) {
+          post.reject(new Error('network unavailable'));
+        } else {
+          post.resolve({ ok: false, status: 429, json: async function () { return {}; } });
+        }
+        await flush(); await flush();
+        var failure = sb.status();
+        assert.match(failure, /^Submission failed: .+/, 'the active submission has a visible error');
+        if (fileFailure) reader.onerror();
+        else { reader.result = POLY_B; reader.onload(); }
+        assert.strictEqual(sb.status(), failure, 'the fallback file notice must not replace the submission error');
+        assert.strictEqual(sb.confirmation(), '', 'a failed submission stays unconfirmed');
+        await captureReviewed(sb);
+        assert.doesNotMatch(sb.status(), /^Submission failed:/, 'an explicit recheck replaces the old error');
+        assertNoHarnessErrors(sb);
+      });
+    });
+  });
+
   caseOf('RED: a late response for a superseded submission cannot confirm after remount', async function () {
     var sb = buildSandbox();
     installReader(sb.ctx, 'fast');
