@@ -1090,17 +1090,84 @@ func pendingProposalWithNameTx(tx *sql.Tx, name string, ignoreID int64) (int64, 
 	return found, nil
 }
 
-// pendingProposalWithKeyTx returns the id of the pending thread this hashed
-// submission token already created, or 0 when there is none. It is what makes
-// a double-clicked submit reuse its thread instead of failing on the pending-
-// name rule or minting a duplicate candidate.
-func pendingProposalWithKeyTx(tx *sql.Tx, keyHash string) (int64, error) {
-	var found int64
-	query := "SELECT COALESCE(MAX(id), 0) FROM hash_region_proposals WHERE status = 'pending' AND submission_key_hash = ?"
-	if err := tx.QueryRow(query, keyHash).Scan(&found); err != nil {
-		return 0, fmt.Errorf("look up pending submission token: %w", err)
+// proposalSubmissionSnapshot is the STABLE acknowledgement a visitor's
+// submission key + payload pair entitles them to: the thread id and the
+// candidate exactly as it was FIRST submitted. It is read from the immutable
+// append-only 'submitted' event, never from the mutable live head, so a
+// private admin rename/reparent/revision afterwards can never leak through a
+// public replay (finding 1).
+type proposalSubmissionSnapshot struct {
+	proposalID int64
+	name       string
+	parentName string
+	note       string
+	geometry   string
+}
+
+// submittedSnapshotWithKeyTx returns the earliest 'submitted' event whose
+// snapshot payload byte-matches this visitor's candidate under the given
+// hashed submission token, or nil when no thread was ever acknowledged to
+// that key with exactly that payload. The match is bound to the immutable
+// submitted record (finding 1): a private admin correction moves the live
+// head but never rewrites this event, so replaying the ORIGINAL payload and
+// key keeps returning the same stable acknowledgement; an EDITED candidate
+// reusing a stale client key never matches and falls through to the normal
+// name/capacity path instead of being silently acknowledged as some other
+// thread that merely shares the key.
+func submittedSnapshotWithKeyTx(tx *sql.Tx, keyHash, regionName, parent, noteText, geometryText string) (*proposalSubmissionSnapshot, error) {
+	query := `SELECT e.proposal_id, e.name, e.parent_name, e.note, e.geometry_json
+		FROM hash_region_proposal_events e
+		JOIN hash_region_proposals p ON p.id = e.proposal_id
+		WHERE e.kind = 'submitted' AND p.submission_key_hash = ?
+		  AND e.name = ? AND e.parent_name = ? AND e.note = ? AND e.geometry_json = ?
+		ORDER BY e.id ASC LIMIT 1`
+	var snap proposalSubmissionSnapshot
+	scanErr := tx.QueryRow(query, keyHash, regionName, parent, noteText, geometryText).
+		Scan(&snap.proposalID, &snap.name, &snap.parentName, &snap.note, &snap.geometry)
+	if scanErr == sql.ErrNoRows {
+		return nil, nil
 	}
-	return found, nil
+	if scanErr != nil {
+		return nil, fmt.Errorf("look up submitted acknowledgement for token: %w", scanErr)
+	}
+	return &snap, nil
+}
+
+// submissionAckFromSnapshot rebuilds the visitor-visible acknowledgement of a
+// stored submission from its immutable snapshot. The head row only needs to
+// still exist (proposal history is permanent and never auto-deleted); its
+// mutable columns are deliberately NOT consulted, which is what keeps the
+// public replay answer stable across private moderation.
+func submissionAckFromSnapshot(snap proposalSubmissionSnapshot) HashRegionProposal {
+	return HashRegionProposal{
+		ProposalID:   snap.proposalID,
+		Revision:     1,
+		ProposalName: snap.name,
+		ParentName:   snap.parentName,
+		Note:         snap.note,
+		GeometryJSON: snap.geometry,
+		Status:       proposalStatusPending,
+	}
+}
+
+// submissionKeyStillOwnedByTx reports whether the given thread still answers
+// to this hashed submission token. A visitor who edits their candidate and
+// reuses the stale client key mints a NEW thread that shares the same token
+// — that is the same session rotating its own payload, not a new visitor
+// taking over the key, so every thread this token created still acknowledges
+// it. A thread created under a DIFFERENT token can never answer to this one:
+// its rows carry their own digest, so an old session whose payload happens to
+// byte-match another session's submission is never acknowledged as that one.
+func submissionKeyStillOwnedByTx(tx *sql.Tx, proposalID int64, keyHash string) (bool, error) {
+	var matches int64
+	err := tx.QueryRow(
+		"SELECT COUNT(*) FROM hash_region_proposals WHERE submission_key_hash = ? AND id = ?",
+		keyHash, proposalID,
+	).Scan(&matches)
+	if err != nil {
+		return false, fmt.Errorf("look up submission token ownership: %w", err)
+	}
+	return matches > 0, nil
 }
 
 // countPendingProposalsTx counts pending threads inside a transaction, so the
@@ -1378,16 +1445,18 @@ func (s *Store) RecordHashRegionProposal(name, parentName, note, geometryJSON, s
 		keyHash = hashToken(trimmedKey)
 	}
 	if len(keyHash) > 0 {
-		reuseID, reuseErr := pendingProposalWithKeyTx(tx, keyHash)
-		if reuseErr != nil {
-			return HashRegionProposal{}, reuseErr
+		snapshot, snapshotErr := submittedSnapshotWithKeyTx(tx, keyHash, regionName, parent, noteText, geometryText)
+		if snapshotErr != nil {
+			return HashRegionProposal{}, snapshotErr
 		}
-		if reuseID > 0 {
-			existing, readErr := readProposalTx(tx, reuseID)
-			if readErr != nil {
-				return HashRegionProposal{}, readErr
+		if snapshot != nil {
+			stillOwned, ownerErr := submissionKeyStillOwnedByTx(tx, snapshot.proposalID, keyHash)
+			if ownerErr != nil {
+				return HashRegionProposal{}, ownerErr
 			}
-			return existing, nil
+			if stillOwned {
+				return submissionAckFromSnapshot(*snapshot), nil
+			}
 		}
 	}
 
