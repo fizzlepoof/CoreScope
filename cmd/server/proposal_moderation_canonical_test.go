@@ -530,3 +530,71 @@ func reviseWithNotePayload(proposalID, revision int64, name, note, geometry stri
 		",\"name\":\"" + name + "\",\"note\":\"" + note +
 		"\",\"geometry\":" + geometry + "}"
 }
+
+// TestHeadRedactionPreservesReviseCheckpoint is the finding-5 checkpoint/gate
+// half of the contract: redaction must participate in revision/conflict
+// handling, and a clean replacement at the post-redaction revision must have
+// coherent state. A correct conflict baseline is only useful if the thread
+// stays usable through the SAME registered revise handler after the mask:
+// the fresh correction must persist its own note, clear the redacted flag,
+// and leave the live head showing the clean replacement rather than the
+// masked tombstone. The store primitive passing this round trip while the
+// registered handler refuses it (or vice versa) is exactly the contract gap
+// this gate catches end-to-end.
+func TestHeadRedactionPreservesReviseCheckpoint(t *testing.T) {
+	srv := newTestAdminServer(t)
+	seeded := seedModeratedQueue(t, srv)
+	session, csrf := logModeratorIn(t, srv)
+
+	masked := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/redact", srv.handleAdminProposalRedact,
+		redactPayload(seeded.ProposalID, seeded.Revision, "visitor note contained an email address"))
+	if masked.Code != http.StatusOK {
+		t.Fatalf("head redaction: want 200, got %d: %s", masked.Code, masked.Body.String())
+	}
+
+	headAfter, readErr := srv.admin.GetHashRegionProposal(seeded.ProposalID)
+	if readErr != nil {
+		t.Fatalf("read thread after head redaction: %v", readErr)
+	}
+	if headAfter.Revision != seeded.Revision+1 {
+		t.Fatalf("head redaction must advance the revision, got r%d (was r%d)",
+			headAfter.Revision, seeded.Revision)
+	}
+	if !headAfter.NoteRedacted || headAfter.Note != "" {
+		t.Fatalf("head redaction must mask the live note, got redacted=%v note=%q",
+			headAfter.NoteRedacted, headAfter.Note)
+	}
+
+	stale := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/revise", srv.handleAdminProposalRevise,
+		revisePayload(seeded.ProposalID, seeded.Revision, "corrected bay", barePolygonA()))
+	if stale.Code != http.StatusConflict {
+		t.Fatalf("correction drafted before the mask must conflict: want 409, got %d: %s",
+			stale.Code, stale.Body.String())
+	}
+
+	fresh := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/revise", srv.handleAdminProposalRevise,
+		reviseWithNotePayload(seeded.ProposalID, headAfter.Revision, "corrected bay",
+			"clean replacement note", barePolygonA()))
+	if fresh.Code != http.StatusOK {
+		t.Fatalf("checkpoint after redaction: clean correction at the post-mask revision must pass through the registered handler, want 200, got %d: %s",
+			fresh.Code, fresh.Body.String())
+	}
+
+	rewritten, rewriteErr := srv.admin.GetHashRegionProposal(seeded.ProposalID)
+	if rewriteErr != nil {
+		t.Fatalf("read thread after clean correction: %v", rewriteErr)
+	}
+	if rewritten.Note != "clean replacement note" {
+		t.Errorf("the post-redaction checkpoint must persist the fresh note, got %q", rewritten.Note)
+	}
+	if rewritten.NoteRedacted {
+		t.Errorf("a clean replacement through the registered handler must clear note_redacted, got flag=true")
+	}
+	if rewritten.Revision != headAfter.Revision+1 {
+		t.Errorf("the post-redaction checkpoint must land as a new version, got revision %d (checkpoint was %d)",
+			rewritten.Revision, headAfter.Revision)
+	}
+}
