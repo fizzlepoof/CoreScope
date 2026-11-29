@@ -1597,6 +1597,7 @@ cmd_update() {
 # Match internal/admindb's current schema. Check table identity, required
 # columns, b-tree integrity and referential integrity without emitting data.
 ADMIN_SNAPSHOT_CHECK="
+  PRAGMA journal_mode;
   SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN (
     'admins','admin_sessions','hash_regions','hash_region_proposals',
     'hash_region_proposal_events','hash_regions_save_revision','regions');
@@ -1638,9 +1639,9 @@ backup_admin_state() (
     err "Backup destination already contains admin state; choose a new directory"
     return 1
   fi
-  containers=$(docker ps --format '{{.Names}}') || return 1
+  containers=$(docker ps --filter name=corescope-prod --format '{{.Names}}') || return 1
   local -a runner
-  if grep -qx corescope-prod <<< "$containers"; then
+  if [[ $'\n'$containers$'\n' = *$'\ncorescope-prod\n'* ]]; then
     runner=(docker exec corescope-prod sh)
   elif admin_state_paths_exist "$PROD_DATA"; then
     data_dir=$(cd -- "$PROD_DATA" && pwd -P) || return 1
@@ -1671,7 +1672,7 @@ backup_admin_state() (
     cd "$tmp"
     sqlite3 -batch -bail -readonly "$db" ".timeout 5000" ".backup admin.db"
     [ "$(sqlite3 -batch -bail admin.db "PRAGMA journal_mode=DELETE;")" = delete ]
-    [ "$(sqlite3 -batch -bail -readonly admin.db "$2")" = "$(printf "7\nok")" ]
+    [ "$(sqlite3 -batch -bail -readonly admin.db "$2")" = "$(printf "delete\n7\nok")" ]
     cat admin.db
   ' sh /app/data/admin.db "$ADMIN_SNAPSHOT_CHECK" > "$stage/admin.db" || rc=$?
   if [ "$rc" = 44 ] && ! admin_state_paths_exist "$PROD_DATA"; then
@@ -1694,7 +1695,7 @@ backup_admin_state() (
 cmd_backup() {
   TIMESTAMP=$(date +%Y%m%d-%H%M%S)
   BACKUP_DIR="${1:-./backups/corescope-${TIMESTAMP}}"
-  mkdir -p "$BACKUP_DIR"
+  mkdir -p "$BACKUP_DIR" || return 1
 
   info "Backing up to ${BACKUP_DIR}/"
 
@@ -1704,7 +1705,7 @@ cmd_backup() {
   # Always use bind mount path (from .env or default)
   DB_PATH="$PROD_DATA/meshcore.db"
   if [ -f "$DB_PATH" ]; then
-    cp "$DB_PATH" "$BACKUP_DIR/meshcore.db"
+    cp "$DB_PATH" "$BACKUP_DIR/meshcore.db" || return 1
     log "Database ($(du -h "$BACKUP_DIR/meshcore.db" | cut -f1))"
   elif container_running "corescope-prod"; then
     docker cp corescope-prod:/app/data/meshcore.db "$BACKUP_DIR/meshcore.db" 2>/dev/null && \
@@ -1715,16 +1716,16 @@ cmd_backup() {
 
   # Config (now lives in data dir)
   if [ -f "$PROD_DATA/config.json" ]; then
-    cp "$PROD_DATA/config.json" "$BACKUP_DIR/config.json"
+    cp "$PROD_DATA/config.json" "$BACKUP_DIR/config.json" || return 1
     log "config.json"
   elif [ -f config.json ]; then
-    cp config.json "$BACKUP_DIR/config.json"
+    cp config.json "$BACKUP_DIR/config.json" || return 1
     log "config.json (legacy repo root)"
   fi
 
   # Caddyfile
   if [ -f caddy-config/Caddyfile ]; then
-    cp caddy-config/Caddyfile "$BACKUP_DIR/Caddyfile"
+    cp caddy-config/Caddyfile "$BACKUP_DIR/Caddyfile" || return 1
     log "Caddyfile"
   fi
 
@@ -1732,10 +1733,10 @@ cmd_backup() {
   # Always use bind mount path (from .env or default)
   THEME_PATH="$PROD_DATA/theme.json"
   if [ -f "$THEME_PATH" ]; then
-    cp "$THEME_PATH" "$BACKUP_DIR/theme.json"
+    cp "$THEME_PATH" "$BACKUP_DIR/theme.json" || return 1
     log "theme.json"
   elif [ -f theme.json ]; then
-    cp theme.json "$BACKUP_DIR/theme.json"
+    cp theme.json "$BACKUP_DIR/theme.json" || return 1
     log "theme.json"
   fi
 
@@ -1748,9 +1749,34 @@ cmd_backup() {
 
 # ─── Restore ──────────────────────────────────────────────────────────────
 
-cmd_restore() {
-  if [ -z "$1" ]; then
-    err "Usage: ./manage.sh restore <backup-dir-or-db-file>"
+stage_admin_recovery() {
+  local archive="$1" stage="$2" path expected actual
+  for path in "$archive/admin.db" "$archive/admin.db.sha256"; do
+    [ -f "$path" ] && [ ! -L "$path" ] || return 1
+  done
+  for path in "$archive/admin.db-wal" "$archive/admin.db-shm" "$archive/admin.db-journal"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then return 1; fi
+  done
+  (umask 077; cat "$archive/admin.db" > "$stage/admin.db") || return 1
+  expected=$(< "$archive/admin.db.sha256") || return 1
+  actual=$(admin_snapshot_digest "$stage/admin.db") || return 1
+  [[ "$expected" =~ ^[0-9a-f]{64}$ && "$expected" = "$actual" ]] || return 1
+
+  # Validate the exact staged bytes, never opening the archive or live DB.
+  admin_snapshot_run -i corescope:latest -c '
+    set -eu
+    umask 077
+    tmp=$(mktemp -d)
+    trap '\''rm -rf "$tmp"'\'' EXIT
+    cat > "$tmp/admin.db"
+    [ "$(sqlite3 -batch -bail -readonly "$tmp/admin.db" "$1")" = "$(printf "delete\n7\nok")" ]
+  ' sh "$ADMIN_SNAPSHOT_CHECK" < "$stage/admin.db"
+}
+
+cmd_restore() (
+  local recover_admin=false admin_stage containers pre_restore
+  if [ -z "${1:-}" ] || [ "$#" -gt 2 ] || { [ -n "${2:-}" ] && [ "$2" != --recover-admin ]; }; then
+    err "Usage: ./manage.sh restore <backup-dir-or-db-file> [--recover-admin]"
     if [ -d "./backups" ]; then
       echo ""
       echo "   Available backups:"
@@ -1762,19 +1788,18 @@ cmd_restore() {
         fi
       done
     fi
-    exit 1
+    return 1
   fi
+  if [ "${2:-}" = --recover-admin ]; then recover_admin=true; fi
 
   # Accept either a directory (full backup) or a single .db file
   if [ -d "$1" ]; then
     DB_FILE="$1/meshcore.db"
-    ADMIN_FILE="$1/admin.db"
     CONFIG_FILE="$1/config.json"
     CADDY_FILE="$1/Caddyfile"
     THEME_FILE="$1/theme.json"
   elif [ -f "$1" ]; then
     DB_FILE="$1"
-    ADMIN_FILE=""
     CONFIG_FILE=""
     CADDY_FILE=""
     THEME_FILE=""
@@ -1797,10 +1822,34 @@ cmd_restore() {
   fi
   preflight_require_mqtt_source "$candidate_config" || return 1
 
+  if $recover_admin; then
+    if [ ! -d "$1" ] || ! admin_state_paths_exist "$1"; then
+      err "Admin recovery requires a backup directory with a verified admin.db snapshot"
+      return 1
+    fi
+    if admin_state_paths_exist "$PROD_DATA"; then
+      err "Admin recovery requires a clean destination; existing admin state was not changed"
+      return 1
+    fi
+    mkdir -p "$PROD_DATA" || return 1
+    admin_stage=$(mktemp -d "$PROD_DATA/.admin-restore.XXXXXX") || return 1
+    trap 'rm -rf -- "$admin_stage"' EXIT
+    if ! stage_admin_recovery "$1" "$admin_stage"; then
+      err "Admin recovery requires a standalone admin.db snapshot with a matching checksum and valid schema/integrity"
+      return 1
+    fi
+  fi
+
   echo ""
   info "Will restore from: $1"
   [ -f "$DB_FILE" ] && echo "   • Database"
-  [ -n "$ADMIN_FILE" ] && [ -f "$ADMIN_FILE" ] && echo "   • Admin state admin.db"
+  if $recover_admin; then
+    warn "Admin recovery: confirm only if you have verified the snapshot will not undo any later redactions"
+  elif [ -d "$1" ] && admin_state_paths_exist "$1"; then
+    warn "Not importing archive admin.db; leaving current admin state unchanged"
+  else
+    warn "Backup has no admin.db — leaving current admin state unchanged"
+  fi
   [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ] && echo "   • config.json"
   [ -n "$CADDY_FILE" ] && [ -f "$CADDY_FILE" ] && echo "   • Caddyfile"
   [ -n "$THEME_FILE" ] && [ -f "$THEME_FILE" ] && echo "   • theme.json"
@@ -1813,56 +1862,63 @@ cmd_restore() {
 
   # Backup current state first
   info "Backing up current state..."
-  cmd_backup "./backups/corescope-pre-restore-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p ./backups || return 1
+  pre_restore=$(mktemp -d "./backups/corescope-pre-restore-$(date +%Y%m%d-%H%M%S)-XXXXXX") || return 1
+  cmd_backup "$pre_restore" || return 1
+  if $recover_admin && admin_state_paths_exist "$pre_restore"; then
+    err "Admin recovery refused: production still has admin state"
+    return 1
+  fi
 
-  dc_prod stop prod 2>/dev/null || true
+  if ! dc_prod stop prod; then
+    err "Could not stop production; restore aborted without replacing files"
+    return 1
+  fi
+  containers=$(docker ps --filter name=corescope-prod --format '{{.Names}}') || return 1
+  if [[ $'\n'$containers$'\n' = *$'\ncorescope-prod\n'* ]]; then
+    err "Production is still running; restore aborted without replacing files"
+    return 1
+  fi
+
+  if $recover_admin; then
+    # No sidecar deletion, and hard link installation cannot clobber a file
+    # that appeared after the check. Both paths are on the same filesystem.
+    if admin_state_paths_exist "$PROD_DATA" || ! ln "$admin_stage/admin.db" "$PROD_DATA/"; then
+      err "Could not install admin.db into a clean destination; restore aborted"
+      return 1
+    fi
+    log "Verified admin state admin.db recovered"
+  fi
 
   # Restore database
-  mkdir -p "$PROD_DATA"
+  mkdir -p "$PROD_DATA" || return 1
   DEST_DB="$PROD_DATA/meshcore.db"
-  cp "$DB_FILE" "$DEST_DB"
+  cp "$DB_FILE" "$DEST_DB" || return 1
   log "Database restored"
-
-  # Restore admin state (accounts + approved definitions + proposal history).
-  # The server refuses to open a corrupt admin.db, so only stage sidecars
-  # alongside their main file; a stale sidecar without its partner can
-  # shadow valid data. Backups taken before admin.db existed simply skip
-  # this step, matching the pre-existing behaviour for those archives.
-  if [ -n "$ADMIN_FILE" ] && [ -f "$ADMIN_FILE" ]; then
-    DEST_ADMIN="$PROD_DATA/admin.db"
-    rm -f "${DEST_ADMIN}-wal" "${DEST_ADMIN}-shm"
-    cp "$ADMIN_FILE" "$DEST_ADMIN"
-    for sidecar in "-wal" "-shm"; do
-      [ -f "${ADMIN_FILE}${sidecar}" ] && cp "${ADMIN_FILE}${sidecar}" "$PROD_DATA/" || true
-    done
-    log "Admin state admin.db restored"
-  else
-    warn "Backup has no admin.db — admin accounts, approved regions and proposal history keep their current state"
-  fi
 
   # Restore config if present
   if [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ]; then
-    cp "$CONFIG_FILE" "$PROD_DATA/config.json"
+    cp "$CONFIG_FILE" "$PROD_DATA/config.json" || return 1
     log "config.json restored to ${PROD_DATA}/"
   fi
 
   # Restore Caddyfile if present
   if [ -n "$CADDY_FILE" ] && [ -f "$CADDY_FILE" ]; then
-    mkdir -p caddy-config
-    cp "$CADDY_FILE" caddy-config/Caddyfile
+    mkdir -p caddy-config || return 1
+    cp "$CADDY_FILE" caddy-config/Caddyfile || return 1
     log "Caddyfile restored"
   fi
 
   # Restore theme if present
   if [ -n "$THEME_FILE" ] && [ -f "$THEME_FILE" ]; then
     DEST_THEME="$PROD_DATA/theme.json"
-    cp "$THEME_FILE" "$DEST_THEME"
+    cp "$THEME_FILE" "$DEST_THEME" || return 1
     log "theme.json restored"
   fi
 
-  launch_prod -d prod
+  launch_prod -d prod || return 1
   log "Restored and restarted."
-}
+)
 
 # ─── MQTT Test ────────────────────────────────────────────────────────────
 
@@ -1946,8 +2002,8 @@ cmd_help() {
   printf '%b\n' "  ${BOLD}Maintain${NC}"
   echo "    update [version]   Update to version (no arg=latest tag, 'latest'=master tip, or e.g. v3.1.0)"
   echo "    promote            Promote staging → production (backup + restart)"
-  echo "    backup [dir]       Full backup: database + config + theme"
-  echo "    restore <d>        Restore from backup dir or .db file"
+  echo "    backup [dir]       Back up admin state, packet database, config and theme"
+  echo "    restore <d> [--recover-admin]  Restore packet data/config; admin recovery is opt-in and clean-target only"
   echo "    mqtt-test          Check if MQTT data is flowing"
   echo ""
   echo "Prod uses docker-compose.yml; staging uses ${STAGING_COMPOSE_FILE}."
@@ -1967,7 +2023,7 @@ case "${1:-help}" in
   update)    cmd_update "$2" ;;
   promote)   cmd_promote ;;
   backup)    cmd_backup "$2" ;;
-  restore)   cmd_restore "$2" ;;
+  restore)   cmd_restore "${@:2}" ;;
   mqtt-test) cmd_mqtt_test ;;
   reset)     cmd_reset ;;
   help|*)    cmd_help ;;
