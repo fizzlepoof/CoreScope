@@ -7064,11 +7064,11 @@
         ],
         "flags": []
       },
-      "status": "dormant",
+      "status": "active",
       "statusEvidence": [
         {
-          "source": "inventory audit",
-          "detail": "not listed in package.json, test-all.sh, .github/workflows/deploy.yml, AGENTS.md, or README.md"
+          "source": ".github/workflows/deploy.yml",
+          "detail": "explicit public hash-region proposal browser step"
         }
       ],
       "classificationEvidence": [
@@ -8898,11 +8898,11 @@
         "environment": [],
         "flags": []
       },
-      "status": "dormant",
+      "status": "active",
       "statusEvidence": [
         {
-          "source": "inventory audit",
-          "detail": "not listed in package.json, test-all.sh, .github/workflows/deploy.yml, AGENTS.md, or README.md"
+          "source": ".github/workflows/deploy.yml",
+          "detail": "explicit admin-state backup and restore integration step"
         }
       ],
       "classificationEvidence": [

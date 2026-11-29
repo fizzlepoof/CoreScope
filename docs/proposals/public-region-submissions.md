@@ -1,9 +1,10 @@
 # Proposal: public region submissions and administrator review
 
-> **Status: design review only — implementation has not started.**
-> This change publishes a proposal, not a working feature. Product intent is
-> agreed for this draft; maintainer feedback is requested before implementation.
-> No application code, database migration, configuration, or deployment is changed.
+> **Status: implementation under review.** This document records the agreed
+> feature goals and acceptance criteria. The implementation adds a dedicated
+> proposal page under **Tools** with GeoJSON and U.S. county inputs; the
+> workflow below describes the original design. For verified behavior and
+> rollout status, see the pull request's validation and rollout sections.
 
 ## At a glance
 

@@ -140,6 +140,9 @@ jobs:
           set -e
           node tests/unit/test-hash-region-admin-proposals.js
 
+      - name: Admin-state backup and restore integration
+        run: bash tests/integration/test-manage-backup-admin-db.sh
+
       - name: 🛡️ Preflight XSS gate — actual --diff check (PR only)
         # The fixture self-test above (tests/integration/test-preflight-xss-gate.js) only
         # asserts the script's behavior against fixtures. It does NOT scan
@@ -377,6 +380,9 @@ jobs:
 
       - name: Region Scope helper and administrator browser contracts
         run: node tests/e2e/test-region-scope-e2e.js
+
+      - name: Public hash-region proposal browser contracts
+        run: node tests/e2e/test-propose-hash-region-e2e.js
 
       # #1616: slide-over focus-restore flake-gate. Runs the slide-over
       # E2E 20 consecutive times against the SAME backend instance so
