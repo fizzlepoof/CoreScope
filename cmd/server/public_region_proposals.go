@@ -164,7 +164,7 @@ func unwrapPublicGeoJSON(raw json.RawMessage) (string, error) {
 				continue
 			}
 			var members []json.RawMessage
-			if err := json.Unmarshal(coordinates, &members); err != nil {
+			if err := json.Unmarshal(coordinates, &members); err != nil || len(members) == 0 {
 				return "", errors.New("MultiPolygon member coordinates are invalid")
 			}
 			for _, member := range members {

@@ -1662,19 +1662,6 @@ func (s *Store) recordHashRegionProposal(name, parentName, note, geometryJSON, s
 		keyHash = hashToken(trimmedKey)
 	}
 	if len(keyHash) > 0 {
-		var redacted int
-		err := tx.QueryRow(`SELECT EXISTS(
-			SELECT 1 FROM hash_region_proposal_events e
-			JOIN hash_region_proposals p ON p.id = e.proposal_id
-			WHERE e.kind = 'submitted' AND e.redacted = 1 AND p.submission_key_hash = ?
-			  AND e.name = ? AND e.parent_name = ? AND e.geometry_json = ?
-		)`, keyHash, regionName, parent, geometryText).Scan(&redacted)
-		if err != nil {
-			return HashRegionProposal{}, fmt.Errorf("look up unverifiable submission: %w", err)
-		}
-		if redacted != 0 {
-			return HashRegionProposal{}, ErrProposalRetryUnverifiable
-		}
 		snapshot, snapshotErr := submittedSnapshotWithKeyTx(tx, keyHash, regionName, parent, noteText, geometryText)
 		if snapshotErr != nil {
 			return HashRegionProposal{}, snapshotErr
@@ -1687,6 +1674,19 @@ func (s *Store) recordHashRegionProposal(name, parentName, note, geometryJSON, s
 			if stillOwned {
 				return submissionAckFromSnapshot(*snapshot), nil
 			}
+		}
+		var redacted int
+		err := tx.QueryRow(`SELECT EXISTS(
+			SELECT 1 FROM hash_region_proposal_events e
+			JOIN hash_region_proposals p ON p.id = e.proposal_id
+			WHERE e.kind = 'submitted' AND e.redacted = 1 AND p.submission_key_hash = ?
+			  AND e.name = ? AND e.parent_name = ? AND e.geometry_json = ?
+		)`, keyHash, regionName, parent, geometryText).Scan(&redacted)
+		if err != nil {
+			return HashRegionProposal{}, fmt.Errorf("look up unverifiable submission: %w", err)
+		}
+		if redacted != 0 {
+			return HashRegionProposal{}, ErrProposalRetryUnverifiable
 		}
 	}
 
