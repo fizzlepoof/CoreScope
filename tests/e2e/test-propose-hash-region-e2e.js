@@ -106,6 +106,9 @@ async function run() {
         await runNoDuplicateFormTest(desktopPage);
         await runCountyPickerTests(desktopPage);
         await runCountyVsUploadTests(desktopPage);
+        await test('mixed FeatureCollection cannot be previewed or submitted', () => runInvalidPreviewTest(desktopPage, 'mixed'));
+        await test('self-intersecting polygon cannot be previewed or submitted', () => runInvalidPreviewTest(desktopPage, 'crossing'));
+        await test('mobile form warns about sensitive input and explains note visibility before submission', () => runPrivacyTest(mobilePage));
         await test('clearing counties uses the file currently in the chooser', () => runCountyUploadFallbackTest(desktopPage));
         await test('a retired county fetch cannot clear the reopened picker', () => runCountyRemountTest(desktopPage));
 
@@ -467,6 +470,73 @@ async function runNoDuplicateFormTest(page) {
   // Verify the link points to the correct route
   const linkHref = await page.$eval('#region-proposal-link', el => el.href);
   assert.ok(linkHref.includes('/#/tools/propose-hash-region'), 'link points to the dedicated page');
+}
+
+async function runInvalidPreviewTest(page, invalidKind) {
+  await page.goto(`http://localhost:${PORT}/#/tools`);
+  await page.goto(`http://localhost:${PORT}/#/tools/propose-hash-region`);
+  const valid = { type: 'Polygon', coordinates: [[[0, 0], [2, 0], [2, 2], [0, 2], [0, 0]]] };
+  const mixed = { type: 'FeatureCollection', features: [
+    { type: 'Feature', geometry: valid }, { type: 'Feature', geometry: { type: 'Point', coordinates: [0, 0] } },
+  ] };
+  const crossing = { type: 'Polygon', coordinates: [[[0, 0], [3, 3], [0, 3], [2, 0], [0, 0]]] };
+  const submit = page.locator('#propose-submit');
+  const status = page.locator('#propose-status');
+  const paste = page.locator('#propose-paste');
+  await page.fill('#propose-name', '#geometry-fixture');
+  await paste.fill(JSON.stringify(valid));
+  await page.click('#propose-review');
+  assert.ok(await submit.isEnabled(), 'valid starting preview enables Submit');
+
+  if (invalidKind === 'mixed') {
+    await paste.fill(JSON.stringify(mixed));
+    await page.click('#propose-review');
+  } else {
+    await paste.clear();
+    await page.locator('#propose-file').setInputFiles({
+      name: 'crossing.geojson', mimeType: 'application/geo+json', buffer: Buffer.from(JSON.stringify(crossing)),
+    });
+    await status.filter({ hasText: /Candidate|Cannot preview/ }).waitFor({ timeout: 5000 });
+  }
+  assert.ok(await submit.isDisabled(), 'invalid geometry cannot enable Submit');
+  const message = await status.textContent();
+  assert.match(message, /Cannot preview/, 'no successful candidate preview is shown');
+  assert.match(message, invalidKind === 'mixed' ? /Polygon or MultiPolygon/i : /self-intersect/i);
+
+  const postCount = proposalPosts.length;
+  // Exercise the handler as well as the native disabled control.
+  const requests = await page.evaluate(() => {
+    const originalFetch = window.fetch;
+    let posts = 0;
+    window.fetch = (...args) => {
+      if (args[0] === '/api/proposals/hash-regions' && args[1]?.method === 'POST') posts++;
+      return originalFetch(...args);
+    };
+    try {
+      document.querySelector('#propose-submit').dispatchEvent(new MouseEvent('click'));
+      return posts;
+    } finally {
+      window.fetch = originalFetch;
+    }
+  });
+  assert.strictEqual(requests, 0, 'the invalid draft does not dispatch a POST even if the handler is invoked');
+  assert.strictEqual(proposalPosts.length, postCount, 'the fixture received no invalid submission');
+  await paste.fill(JSON.stringify(valid));
+  await page.click('#propose-review');
+  assert.ok(await submit.isEnabled(), 'correcting the candidate allows a fresh preview');
+}
+
+async function runPrivacyTest(page) {
+  const form = page.locator('#propose-form');
+  const warning = form.getByText(/do not include personal information or secrets/i);
+  assert.ok(await warning.isVisible(), 'warning is visible without a successful preview');
+  assert.match(await warning.textContent(), /administrators can see your note.*pending.*if approved.*public region description/i);
+  for (const field of ['#propose-name', '#propose-note', '#propose-paste', '#propose-file']) {
+    const descriptions = await form.locator(field).evaluate(el => (el.getAttribute('aria-describedby') || '')
+      .split(/\s+/).map(id => document.getElementById(id)?.textContent).join(' '));
+    assert.match(descriptions, /personal information or secrets/i, `${field} is associated with the warning`);
+  }
+  assert.ok(await form.locator('#propose-submit').isDisabled(), 'guidance is visible before submission is available');
 }
 
 run().catch(err => {
