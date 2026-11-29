@@ -363,3 +363,28 @@ test('a delayed write from retired A cannot refresh B or erase B drafts; current
   assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'B unsaved correction');
   assert.equal(await rows(page).count(), 1);
 }));
+
+test('a successful retired A redaction refreshes a reopened A review without clearing its draft', { timeout: 20000 }, () => fixture(async h => {
+  const { page, a, events } = h;
+  Object.assign(events.get(11)[0], { kind: 'submitted', note: a.note });
+  await review(page, '#fixture-a');
+  await rows(page).getByText(a.note).waitFor();
+  await rows(page).getByText(a.note).click();
+  await page.locator('#proposal-redact-reason').fill('synthetic delayed mask');
+  const post = h.gate('redact-event');
+  await page.locator('#proposal-event-redact-btn').click();
+  await post.entered;
+
+  await review(page, '#fixture-b');
+  await rows(page).getByText('B-only event').waitFor();
+  await review(page, '#fixture-a');
+  await rows(page).getByText(a.note).waitFor();
+  await page.locator('#proposal-comment-input').fill('A reopened draft');
+  post.release();
+
+  await rows(page).getByText('[redacted', { exact: false }).waitFor();
+  await text(page, '#proposal-selected-status', 'revision 2');
+  assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.');
+  assert.equal(await page.locator('#proposal-comment-input').inputValue(), 'A reopened draft');
+  assert.equal(await rows(page).count(), 2, 'the reopened history includes the redacted row and its new audit event');
+}));
