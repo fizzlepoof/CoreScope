@@ -1594,12 +1594,111 @@ cmd_update() {
 
 # ─── Backup ───────────────────────────────────────────────────────────────
 
+# Match internal/admindb's current schema. Check table identity, required
+# columns, b-tree integrity and referential integrity without emitting data.
+ADMIN_SNAPSHOT_CHECK="
+  SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN (
+    'admins','admin_sessions','hash_regions','hash_region_proposals',
+    'hash_region_proposal_events','hash_regions_save_revision','regions');
+  SELECT id,username,password_hash,role,disabled,created_at,created_by FROM admins LIMIT 0;
+  SELECT token_hash,admin_id,created_at,expires_at,last_seen_at FROM admin_sessions LIMIT 0;
+  SELECT name,parent_name,description,color,geometry_json,created_at FROM hash_regions LIMIT 0;
+  SELECT id,name,parent_name,note,geometry_json,status,revision,note_redacted,submission_key_hash,created_at,updated_at FROM hash_region_proposals LIMIT 0;
+  SELECT id,proposal_id,revision,kind,actor_type,actor_id,actor_username,note,redacted,redaction_target,name,parent_name,geometry_json,created_at FROM hash_region_proposal_events LIMIT 0;
+  SELECT id,revision FROM hash_regions_save_revision LIMIT 0;
+  SELECT code,name,created_at FROM regions LIMIT 0;
+  PRAGMA integrity_check;
+  PRAGMA foreign_key_check;"
+
+admin_state_paths_exist() {
+  local path
+  for path in "$1/admin.db" "$1/admin.db-wal" "$1/admin.db-shm" "$1/admin.db-journal"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then return 0; fi
+  done
+  return 1
+}
+
+admin_snapshot_digest() {
+  local output
+  if command -v sha256sum >/dev/null; then
+    output=$(sha256sum < "$1") || return 1
+  else
+    output=$(shasum -a 256 < "$1") || return 1
+  fi
+  printf '%s\n' "${output%% *}"
+}
+
+admin_snapshot_run() {
+  docker run --rm --pull=never --network none --entrypoint sh "$@"
+}
+
+backup_admin_state() (
+  local archive="$1" containers data_dir stage rc
+  if admin_state_paths_exist "$archive" || [ -e "$archive/admin.db.sha256" ] || [ -L "$archive/admin.db.sha256" ]; then
+    err "Backup destination already contains admin state; choose a new directory"
+    return 1
+  fi
+  containers=$(docker ps --format '{{.Names}}') || return 1
+  local -a runner
+  if grep -qx corescope-prod <<< "$containers"; then
+    runner=(docker exec corescope-prod sh)
+  elif admin_state_paths_exist "$PROD_DATA"; then
+    data_dir=$(cd -- "$PROD_DATA" && pwd -P) || return 1
+    runner=(admin_snapshot_run --mount "type=bind,src=$data_dir,dst=/app/data" corescope:latest)
+  else
+    warn "Admin state admin.db not found — proposal history NOT backed up"
+    return 0
+  fi
+
+  # Keep WAL/SHM access in Docker's kernel, including after an unclean stop.
+  # Only stream the verified, standalone SQLite backup, never the source files.
+  umask 077
+  stage=$(mktemp -d "$archive/.admin-backup.XXXXXX") || return 1
+  trap 'rm -rf -- "$stage"' EXIT
+  rc=0
+  "${runner[@]}" -c '
+    set -eu
+    db=$1
+    if [ ! -f "$db" ] || [ -L "$db" ]; then
+      for path in "$db" "$db-wal" "$db-shm" "$db-journal"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then exit 1; fi
+      done
+      exit 44
+    fi
+    umask 077
+    tmp=$(mktemp -d)
+    trap '\''rm -rf "$tmp"'\'' EXIT
+    cd "$tmp"
+    sqlite3 -batch -bail -readonly "$db" ".timeout 5000" ".backup admin.db"
+    [ "$(sqlite3 -batch -bail admin.db "PRAGMA journal_mode=DELETE;")" = delete ]
+    [ "$(sqlite3 -batch -bail -readonly admin.db "$2")" = "$(printf "7\nok")" ]
+    cat admin.db
+  ' sh /app/data/admin.db "$ADMIN_SNAPSHOT_CHECK" > "$stage/admin.db" || rc=$?
+  if [ "$rc" = 44 ] && ! admin_state_paths_exist "$PROD_DATA"; then
+    warn "Admin state admin.db not found in container — proposal history NOT backed up"
+    return 0
+  fi
+  if [ "$rc" != 0 ] || [ ! -s "$stage/admin.db" ]; then
+    err "Could not create a verified admin.db snapshot; backup incomplete"
+    return 1
+  fi
+  admin_snapshot_digest "$stage/admin.db" > "$stage/admin.db.sha256" || return 1
+  ln "$stage/admin.db" "$archive/" || return 1
+  if ! ln "$stage/admin.db.sha256" "$archive/"; then
+    rm -f -- "$archive/admin.db"
+    return 1
+  fi
+  log "Verified admin state snapshot (admin.db)"
+)
+
 cmd_backup() {
   TIMESTAMP=$(date +%Y%m%d-%H%M%S)
   BACKUP_DIR="${1:-./backups/corescope-${TIMESTAMP}}"
   mkdir -p "$BACKUP_DIR"
 
   info "Backing up to ${BACKUP_DIR}/"
+
+  backup_admin_state "$BACKUP_DIR" || return 1
 
   # Database
   # Always use bind mount path (from .env or default)
@@ -1612,26 +1711,6 @@ cmd_backup() {
       log "Database (via docker cp)" || warn "Could not backup database"
   else
     warn "Database not found (container not running?)"
-  fi
-
-  # Admin state (admin.db — accounts, approved hash regions, and the
-  # permanent proposal/event history added with public region proposals).
-  # Full backups that omitted this file silently dropped proposal history:
-  # the region JSON export only carries approved definitions. The sidecar
-  # files are copied best-effort when present (WAL mode can leave them
-  # between server runs; a stopped container leaves a consistent main DB).
-  ADMIN_DB="$PROD_DATA/admin.db"
-  if [ -f "$ADMIN_DB" ]; then
-    cp "$ADMIN_DB" "$BACKUP_DIR/admin.db"
-    for sidecar in "-wal" "-shm"; do
-      [ -f "${ADMIN_DB}${sidecar}" ] && cp "${ADMIN_DB}${sidecar}" "$BACKUP_DIR/" || true
-    done
-    log "Admin state admin.db ($(du -h "$BACKUP_DIR/admin.db" | cut -f1))"
-  elif container_running "corescope-prod"; then
-    docker cp corescope-prod:/app/data/admin.db "$BACKUP_DIR/admin.db" 2>/dev/null && \
-      log "Admin state admin.db (via docker cp)" || warn "admin.db not found in container — proposal history NOT backed up"
-  else
-    warn "Admin state admin.db not found — proposal history NOT backed up"
   fi
 
   # Config (now lives in data dir)
