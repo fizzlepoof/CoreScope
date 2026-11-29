@@ -600,3 +600,69 @@ func TestHashRegionProposalPendingCapacityIsBounded(t *testing.T) {
 		t.Fatalf("overflow thread was stored: got %v", err)
 	}
 }
+
+// TestDistinctSubmissionsShareOneKeyArePayloadBound (PRO-1427 finding 1)
+// pins the payload-bound idempotency contract for visitor submissions. The
+// browser reproduced a lost-response retry flow: a visitor submits one
+// candidate, edits the name, and submits again while the client reuses its
+// stored submission key. An idempotent replay must mean the EXACT same
+// payload; a changed candidate may never be silently acknowledged as some
+// other pending thread that merely shares the key.
+func TestDistinctSubmissionsShareOneKeyArePayloadBound(t *testing.T) {
+	store := openTestStore(t)
+	seedApprovedRegion(t, store)
+
+	first, err := store.RecordHashRegionProposal("#browser-first", "#parent-region", proposalNote, proposalGeometry, "shared-session-key")
+	if err != nil || first.ProposalID <= 0 {
+		t.Fatalf("first submission: %+v err=%v", first, err)
+	}
+
+	// Identical lost-response retry: same key, byte-identical payload.
+	// This is the ONLY reuse the contract retains — exactly one record.
+	retry, err := store.RecordHashRegionProposal("#browser-first", "#parent-region", proposalNote, proposalGeometry, "shared-session-key")
+	if err != nil {
+		t.Fatalf("identical retry failed: %v", err)
+	}
+	if retry.ProposalID != first.ProposalID || retry.ProposalName != "#browser-first" {
+		t.Fatalf("identical retry must return the same thread: got=%+v want id=%d", retry, first.ProposalID)
+	}
+
+	// Edited candidate reuses the stale key (the reproduced browser flow):
+	// a different name and geometry under the same key. It must NOT be
+	// acknowledged as the untouched #browser-first thread.
+	edited, err := store.RecordHashRegionProposal("#browser-second", "#parent-region", proposalNote, correctedGeometry, "shared-session-key")
+	if err != nil {
+		t.Fatalf("edited candidate under stale key: %v", err)
+	}
+	if edited.ProposalID == first.ProposalID || edited.ProposalName != "#browser-second" {
+		t.Fatalf("changed payload was silently acknowledged as another thread: got id=%d name=%s want new thread #browser-second", edited.ProposalID, edited.ProposalName)
+	}
+
+	secondHead := proposalHead(t, store, edited.ProposalID)
+	if secondHead.GeometryJSON != correctedGeometry || secondHead.Revision != 1 {
+		t.Fatalf("edited candidate not stored as its own first version: %+v", secondHead)
+	}
+	firstHead := proposalHead(t, store, first.ProposalID)
+	if firstHead.ProposalName != "#browser-first" || firstHead.GeometryJSON != proposalGeometry {
+		t.Fatalf("identical-payload thread mutated by a different candidate: %+v", firstHead)
+	}
+	if pendingCount(t, store) != 2 {
+		t.Fatalf("two distinct submissions must both be pending: got=%d", pendingCount(t, store))
+	}
+
+	// A private admin rename of the original thread must never leak through
+	// a public payload-bound replay of the submitted candidate.
+	if _, err := store.ReviseHashRegionProposal(first.ProposalID, 1, "#renamed-first", "#parent-region", "admin correction", proposalGeometry, 7, "admin-one"); err != nil {
+		t.Fatalf("admin revise: %v", err)
+	}
+	replay, err := store.RecordHashRegionProposal("#browser-first", "#parent-region", proposalNote, proposalGeometry, "shared-session-key")
+	if err != nil {
+		t.Fatalf("replay after admin revision: %v", err)
+	}
+	if replay.ProposalName != "#browser-first" || replay.Revision != 1 {
+		t.Fatalf("public replay leaked private moderation state: got name=%s revision=%d", replay.ProposalName, replay.Revision)
+	}
+	if pendingCount(t, store) != 2 {
+		t.Fatalf("replay minted or dropped a thread: got=%d", pendingCount(t, store))
+	}
+}
