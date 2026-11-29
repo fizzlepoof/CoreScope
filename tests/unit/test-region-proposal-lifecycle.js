@@ -19,7 +19,6 @@ async function test(name, fn) {
   catch (error) {
     failed++; failures.push(name);
     console.error('  \u2717 ' + name + ': ' + error.message);
-    if (process.env.LIFECYCLE_DEBUG && error && error.stack) console.error(error.stack.split('\n').slice(0, 6).join('\n'));
   }
 }
 
