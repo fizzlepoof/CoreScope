@@ -334,3 +334,184 @@ func TestCanonicalReopenRespectsPendingCapacity(t *testing.T) {
 		t.Errorf("retry reopen must restore pending")
 	}
 }
+
+// PRO-1427 finding 5: redaction must participate in revision/conflict
+// handling. A head-note redaction masks the live candidate WITHOUT advancing
+// its revision, so an admin who drafted a correction against the pre-redaction
+// revision can still commit it: the stale correction silently reintroduces the
+// masked sensitive note as a brand-new event, and the permanent record says the
+// note was both masked and never masked. Redaction therefore has to move the
+// thread's conflict baseline — a correction issued at the pre-redaction
+// revision must 409 like any other concurrent change instead of resurrecting
+// content an administrator already ordered removed.
+func TestRedactionAdvancesRevisionSoStaleCorrectionConflicts(t *testing.T) {
+	srv := newTestAdminServer(t)
+	seeded := seedModeratedQueue(t, srv)
+	session, csrf := logModeratorIn(t, srv)
+
+	redacted := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/redact", srv.handleAdminProposalRedact,
+		redactPayload(seeded.ProposalID, seeded.Revision, "visitor pasted an access token"))
+	if redacted.Code != http.StatusOK {
+		t.Fatalf("head-note redaction: want 200, got %d: %s", redacted.Code, redacted.Body.String())
+	}
+
+	headAfter, readErr := srv.admin.GetHashRegionProposal(seeded.ProposalID)
+	if readErr != nil {
+		t.Fatalf("read thread after redaction: %v", readErr)
+	}
+	if !headAfter.NoteRedacted || headAfter.Note != "" {
+		t.Fatalf("redaction must mask the live note, got %q flag=%v", headAfter.Note, headAfter.NoteRedacted)
+	}
+	if headAfter.Revision != seeded.Revision+1 {
+		t.Fatalf("redaction must advance the revision so stale drafts conflict, got r%d (was r%d)",
+			headAfter.Revision, seeded.Revision)
+	}
+
+	// The draft correction was written against the PRE-redaction revision and
+	// carries a clean replacement note. It must conflict, not slip through.
+	stale := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/revise", srv.handleAdminProposalRevise,
+		revisePayload(seeded.ProposalID, seeded.Revision, "corrected bay", barePolygonA()))
+	if stale.Code != http.StatusConflict {
+		t.Fatalf("correction at the pre-redaction revision: want 409, got %d: %s",
+			stale.Code, stale.Body.String())
+	}
+	if !strings.Contains(stale.Body.String(), "changed concurrently") {
+		t.Errorf("conflict must name the concurrent change: %q", stale.Body.String())
+	}
+	afterStale, afterErr := srv.admin.GetHashRegionProposal(seeded.ProposalID)
+	if afterErr != nil {
+		t.Fatalf("read thread after refused correction: %v", afterErr)
+	}
+	if afterStale.Note != "" || !afterStale.NoteRedacted {
+		t.Errorf("refused stale correction must not restore masked content, got note=%q flag=%v",
+			afterStale.Note, afterStale.NoteRedacted)
+	}
+
+	// Re-reading the thread and correcting at the CURRENT revision succeeds —
+	// redaction conflicts stale work, it does not freeze the thread.
+	fresh := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/revise", srv.handleAdminProposalRevise,
+		revisePayload(seeded.ProposalID, headAfter.Revision, "corrected bay", barePolygonA()))
+	if fresh.Code != http.StatusOK {
+		t.Fatalf("correction at the post-redaction revision: want 200, got %d: %s",
+			fresh.Code, fresh.Body.String())
+	}
+	updated := decodeModerationResult(t, fresh)
+	if updated.Revision != headAfter.Revision+1 {
+		t.Errorf("fresh correction must land as a new version, got r%d", updated.Revision)
+	}
+	corrected, corrErr := srv.admin.GetHashRegionProposal(seeded.ProposalID)
+	if corrErr != nil {
+		t.Fatalf("read thread after fresh correction: %v", corrErr)
+	}
+	if corrected.Note != "visitor note" && corrected.Note == "" {
+		t.Errorf("clean replacement must persist its note, got %q", corrected.Note)
+	}
+}
+
+// PRO-1427 finding 5 (event door): masking the event that IS the live head
+// must move the same conflict baseline as a head redaction. Otherwise a
+// correction drafted before the mask still succeeds at the old revision and
+// republishes the sensitive text the mask just removed from history.
+func TestEventRedactionOfHeadAdvancesRevision(t *testing.T) {
+	srv := newTestAdminServer(t)
+	seeded := seedModeratedQueue(t, srv)
+	session, csrf := logModeratorIn(t, srv)
+
+	events, eventErr := srv.admin.ListHashRegionProposalEvents(seeded.ProposalID, 10, 0)
+	if eventErr != nil {
+		t.Fatalf("list seeded events: %v", eventErr)
+	}
+	var submittedEventID int64
+	for _, event := range events {
+		if event.Kind == "submitted" {
+			submittedEventID = event.ProposalEventID
+		}
+	}
+	if submittedEventID == 0 {
+		t.Fatalf("seeded thread must carry a submitted event")
+	}
+
+	masked := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/redact-event", srv.handleAdminProposalEventRedact,
+		eventRedactPayload(submittedEventID, "visitor note contained an email address"))
+	if masked.Code != http.StatusOK {
+		t.Fatalf("event redaction: want 200, got %d: %s", masked.Code, masked.Body.String())
+	}
+
+	headAfter, readErr := srv.admin.GetHashRegionProposal(seeded.ProposalID)
+	if readErr != nil {
+		t.Fatalf("read thread after event redaction: %v", readErr)
+	}
+	if headAfter.Revision != seeded.Revision+1 {
+		t.Fatalf("redacting the head event must advance the revision, got r%d (was r%d)",
+			headAfter.Revision, seeded.Revision)
+	}
+
+	stale := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/revise", srv.handleAdminProposalRevise,
+		revisePayload(seeded.ProposalID, seeded.Revision, "corrected bay", barePolygonA()))
+	if stale.Code != http.StatusConflict {
+		t.Fatalf("correction at the pre-mask revision: want 409, got %d: %s",
+			stale.Code, stale.Body.String())
+	}
+
+	// Masking a NON-head event (a comment) must NOT touch the head revision —
+	// only redaction that rewrites live content participates in conflicts.
+	commentW := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/comment", srv.handleAdminProposalComment,
+		commentPayload(seeded.ProposalID, headAfter.Revision, "noting the leak"))
+	if commentW.Code != http.StatusOK {
+		t.Fatalf("seed comment: want 200, got %d: %s", commentW.Code, commentW.Body.String())
+	}
+	allEvents, listErr := srv.admin.ListHashRegionProposalEvents(seeded.ProposalID, 50, 0)
+	if listErr != nil {
+		t.Fatalf("list events after comment: %v", listErr)
+	}
+	var commentEventID int64
+	for _, event := range allEvents {
+		if event.Kind == "comment" {
+			commentEventID = event.ProposalEventID
+		}
+	}
+	if commentEventID == 0 {
+		t.Fatalf("expected a comment event")
+	}
+	maskComment := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/redact-event", srv.handleAdminProposalEventRedact,
+		eventRedactPayload(commentEventID, "admin label cleanup"))
+	if maskComment.Code != http.StatusOK {
+		t.Fatalf("mask comment event: want 200, got %d: %s", maskComment.Code, maskComment.Body.String())
+	}
+	unchanged, unchangedErr := srv.admin.GetHashRegionProposal(seeded.ProposalID)
+	if unchangedErr != nil {
+		t.Fatalf("read thread after comment mask: %v", unchangedErr)
+	}
+	if unchanged.Revision != headAfter.Revision {
+		t.Errorf("masking a non-head event must leave the head revision alone, got r%d want r%d",
+			unchanged.Revision, headAfter.Revision)
+	}
+
+	// A correction at the current revision still succeeds after all this.
+	fresh := postModeration(t, srv, session, csrf,
+		"/api/admin/proposals/hash-regions/revise", srv.handleAdminProposalRevise,
+		revisePayload(seeded.ProposalID, unchanged.Revision, "corrected bay", barePolygonA()))
+	if fresh.Code != http.StatusOK {
+		t.Fatalf("correction at the current revision: want 200, got %d: %s",
+			fresh.Code, fresh.Body.String())
+	}
+	clean, cleanErr := srv.admin.GetHashRegionProposal(seeded.ProposalID)
+	if cleanErr != nil {
+		t.Fatalf("read thread after clean correction: %v", cleanErr)
+	}
+	// A clean replacement note clears the redacted flag: the live head now
+	// shows fresh, unmasked content and must not keep claiming to be masked.
+	if clean.NoteRedacted {
+		t.Errorf("clean replacement note must clear note_redacted, got flag=true note=%q", clean.Note)
+	}
+	if clean.Note != "visitor note" {
+		t.Errorf("clean replacement must persist the submitted-equivalent note through revise, got %q", clean.Note)
+	}
+}
