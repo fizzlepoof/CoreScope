@@ -45,6 +45,10 @@ html[data-theme="dark"] {
 .region-scope-commands { min-height: 48px; margin: 8px 0; padding: 12px; overflow: auto; white-space: pre; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; }
 .region-scope-warning { color: var(--warning); font-size: 12px; }
 .region-scope-empty { color: var(--text-muted); font-style: italic; }
+.regions-map-page { position: relative; display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; }
+#regionsMap { flex: 1 1 auto; min-height: 0; width: 100%; }
+.regions-proposal-link { position: relative; z-index: 1; flex: 0 0 auto; margin: 0; padding: 8px 12px; background: var(--surface-1); border-bottom: 1px solid var(--border); color: var(--text-muted); font-size: 13px; line-height: 1.4; }
+.regions-proposal-link a { font-weight: var(--fw-semibold, 600); }
 @media (max-width: 800px) {
   .region-scope-layout { grid-template-columns: 1fr; }
   #region-scope-map { height: 320px; }

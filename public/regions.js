@@ -20,8 +20,9 @@
   var esc = (typeof escapeHtml === 'function') ? escapeHtml : function (s) { return String(s == null ? '' : s); };
 
   function pageHtml() {
-    return '<div style="position:relative;width:100%;height:100%;">' +
-      '<div id="regionsMap" style="width:100%;height:100%;"></div>' +
+    return '<div class="regions-map-page">' +
+      '<p class="regions-proposal-link">Need a new area? <a href="#/tools/propose-hash-region">Propose a hash region</a> — the proposal stays private until an administrator approves it.</p>' +
+      '<div id="regionsMap"></div>' +
       // Hidden checkbox+label pair — createScopeCoverageOverlay expects
       // real elements with these ids to wire visibility/localStorage
       // against, but this page has no settings panel of its own and
@@ -29,7 +30,6 @@
       '<div style="display:none">' +
         '<label id="regionsScopeCoverageLabel"><input type="checkbox" id="regionsScopeCoverageToggle" checked></label>' +
       '</div>' +
-      '<p class="regions-proposal-link">Need a new area? <a href="#/tools/propose-hash-region">Propose a hash region</a> — the proposal stays private until an administrator approves it.</p>' +
       '<div class="regions-legend" id="regionsLegend" role="region" aria-label="Regions legend">' +
         '<div class="regions-legend-header">' +
           '<span>Regions</span>' +

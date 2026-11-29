@@ -69,6 +69,36 @@ body.auth-gated.authed { visibility: visible; }
 .account-menu-item:hover { background: var(--row-hover); }
 .account-menu-item.danger { color: var(--danger); }
 
+/* The admin has five fixed inline links rather than the app's measured
+   Priority+ navigation. Collapse them before they collide with the account
+   controls, reusing the existing admin hamburger wiring. */
+@media (max-width: 1100px) {
+  .top-nav .hamburger { display: inline-flex; flex: 0 0 auto; }
+  .top-nav .nav-links,
+  .top-nav .nav-links.open {
+    display: none !important;
+    position: fixed;
+    top: 52px;
+    left: 0;
+    right: 0;
+    z-index: 1100;
+    flex-direction: column;
+    gap: 0;
+    max-height: calc(100dvh - 52px);
+    overflow-y: auto;
+    padding: 8px 0;
+    background: var(--nav-bg);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  }
+  .top-nav .nav-links.open { display: flex !important; }
+  .top-nav .nav-links .nav-link { display: flex; min-height: 48px; padding: 12px 20px; }
+  .top-nav .nav-links .nav-link.active { margin: 0; padding: 12px 20px; border-radius: 0; }
+  .top-nav .nav-left { min-width: 0; }
+  .top-nav .nav-brand { white-space: nowrap; }
+  .top-nav .account-menu-btn { max-width: 42vw; }
+  .top-nav .account-menu-btn strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+
 /* --- Page container --- */
 .admin-page { padding: 24px; max-width: 960px; margin: 0 auto; }
 .admin-header { margin-bottom: 20px; }
