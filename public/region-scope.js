@@ -24,6 +24,9 @@
   var urlStateDirty = false;
   var URL_STATE_LIMIT = 8192;
   var URL_NAMES_LIMIT = 256;
+  var proposalUploadText = '';
+  var proposalFormSessionKey = '';
+  var proposalCandidateLayer = null;
 
   // Helper-only keys: never consume the shared overlay's `regions` parameter.
   // Read a bounded hash before parsing; only saved definitions may reach commands.
@@ -346,6 +349,7 @@
       }).addTo(map);
     }
     boundaryLayer = L.layerGroup().addTo(map);
+    proposalCandidateLayer = L.layerGroup().addTo(map);
     map.on('click', function (event) { chooseLocation(event.latlng); });
     showBoundaries();
   }
@@ -370,6 +374,7 @@
     definitions = Array.isArray(body) ? body : [];
     definitions.sort(function (a, b) { return a.name.localeCompare(b.name); });
     rebuildColorTable();
+    updateProposalParentSelector();
     var list = element('region-scope-list');
     list.replaceChildren();
     rowByName.clear();
@@ -436,6 +441,155 @@
     });
   }
 
+  function proposalInputText() {
+    var pasted = String(element('region-proposal-paste').value || '').trim();
+    if (pasted) return pasted;
+    return String(proposalUploadText || '').trim();
+  }
+
+  function proposalParentValue() {
+    var select = element('region-proposal-parent');
+    return select ? select.value : '';
+  }
+
+  function updateProposalParentSelector() {
+    var select = element('region-proposal-parent');
+    if (!select) return;
+    var previous = select.value;
+    select.replaceChildren();
+    var none = document.createElement('option');
+    none.value = '';
+    none.textContent = 'No parent';
+    select.appendChild(none);
+    definitions.forEach(function (definition) {
+      var option = document.createElement('option');
+      option.value = definition.name;
+      option.textContent = definition.name;
+      select.appendChild(option);
+    });
+    select.value = previous;
+  }
+
+  function renderProposalPreview(candidateGeometry) {
+    if (!proposalCandidateLayer) return;
+    proposalCandidateLayer.clearLayers();
+    if (!candidateGeometry) return;
+    showBoundaries();
+    L.geoJSON(candidateGeometry, {
+      style: function () {
+        return {
+          color: color('--region-scope-proposal-color', 'var(--accent)'),
+          weight: 3,
+          dashArray: '6 4',
+          fillOpacity: 0.12,
+        };
+      },
+      interactive: false,
+    }).addTo(proposalCandidateLayer);
+  }
+
+  function fitProposalBounds(bounds) {
+    if (!map || !bounds) return;
+    map.fitBounds([[bounds.south, bounds.west], [bounds.north, bounds.east]], { weight: 0.2 });
+  }
+
+  function reviewProposal() {
+    var status = element('region-proposal-preview-status');
+    var confirmation = element('region-proposal-confirmation');
+    confirmation.textContent = '';
+    var text = proposalInputText();
+    if (!text) {
+      renderProposalPreview(null);
+      status.textContent = 'Paste GeoJSON or choose a GeoJSON file to preview a proposal.';
+      return null;
+    }
+    try {
+      var view = RegionProposalHelpers.buildProposalCandidate(text,
+        element('region-proposal-name').value, proposalParentValue(), element('region-proposal-note').value,
+        definitions, RegionScopeHelpers);
+      renderProposalPreview(view.candidate.geometry);
+      fitProposalBounds(view.preview.bounds);
+      var problemText = view.problems.length ? ' Resolve these before submitting: ' + view.problems.join('; ') : '';
+      status.textContent = 'Candidate "' + view.candidate.name + '" with parent ' +
+        (view.candidate.parentName ? view.candidate.parentName : 'none') + ' · ' + view.preview.vertexCount +
+        ' ring positions · ' + view.preview.approvedBoundaryCount +
+        ' approved boundaries drawn for orientation. approval is pending until an administrator approves it.' +
+        problemText;
+      return view;
+    } catch (error) {
+      renderProposalPreview(null);
+      status.textContent = 'Cannot preview the proposal: ' + error.message;
+      return null;
+    }
+  }
+
+  function submitProposal() {
+    var status = element('region-proposal-preview-status');
+    var confirmation = element('region-proposal-confirmation');
+    var view = reviewProposal();
+    if (!view) return;
+    if (view.problems.length) {
+      status.textContent = 'Resolve the listed problems before submitting.';
+      return;
+    }
+    var payload;
+    try {
+      if (!proposalFormSessionKey) proposalFormSessionKey = RegionProposalHelpers.newSubmissionKey();
+      payload = RegionProposalHelpers.submissionPayload(view.candidate, proposalFormSessionKey);
+    } catch (error) {
+      status.textContent = 'Submission refused: ' + error.message;
+      return;
+    }
+    status.textContent = 'Submitting proposal…';
+    var request = fetch(RegionProposalHelpers.proposalSubmissionEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    request.then(function (response) {
+      return response.json().catch(function () { return null; }).then(function (body) {
+        if (response.ok) {
+          confirmation.textContent = RegionProposalHelpers.pendingConfirmationText(body);
+          if (body && body.proposalName) {
+            confirmation.textContent += ' Recorded as ' + body.proposalName + ' at revision ' +
+              body.revision + ' with status ' + body.status + '.';
+          }
+          status.textContent = 'Proposal submitted. It stays private until an administrator approves it.';
+          return;
+        }
+        var message = body && body.error ? String(body.error) : '';
+        confirmation.textContent = '';
+        status.textContent = 'Submission failed: ' +
+          RegionProposalHelpers.visitorSubmissionError(response.status, message);
+      });
+    }).catch(function (error) {
+      status.textContent = 'Submission failed: ' + RegionProposalHelpers.visitorSubmissionError(0, error.message);
+    });
+  }
+
+  function wireProposalFileInput() {
+    var chooser = element('region-proposal-file');
+    if (!chooser) return;
+    chooser.addEventListener('change', function (event) {
+      var files = (event.target && event.target.files) || chooser.files;
+      if (!files || !files.length) {
+        proposalUploadText = '';
+        return;
+      }
+      var reader = new FileReader();
+      reader.readAsText(files[0]);
+      reader.onload = function () {
+        proposalUploadText = String(reader.result == null ? '' : reader.result);
+        if (String(element('region-proposal-paste').value || '').trim()) element('region-proposal-paste').value = '';
+        reviewProposal();
+      };
+      reader.onerror = function () {
+        proposalUploadText = '';
+        element('region-proposal-preview-status').textContent = 'The selected file could not be read. Paste GeoJSON instead.';
+      };
+    });
+  }
+
   function copyStage(buttonId, outputId, label) {
     var generation = loadGeneration;
     var status = element('region-scope-status');
@@ -497,6 +651,19 @@
               '<section class="region-scope-stage" aria-labelledby="region-optional-title"><div class="region-scope-command-head"><h3 id="region-optional-title">3. Optional home/default</h3><button type="button" class="btn-secondary" id="copy-region-home-default">Copy optional choices</button></div><p class="region-scope-help">Applies only the home and default choices selected above. Leave both at “No choice” to skip this step.</p><pre id="region-scope-home-default-commands" class="region-scope-commands" tabindex="0"></pre></section>' +
               '<section class="region-scope-stage" aria-labelledby="region-save-title"><div class="region-scope-command-head"><h3 id="region-save-title">4. Persist hierarchy</h3><button type="button" class="btn-secondary" id="copy-region-save">Copy save</button></div><p class="region-scope-help">Writes the verified in-memory hierarchy to persistent storage so it survives a reboot.</p><pre id="region-scope-save-command" class="region-scope-commands" tabindex="0"></pre></section>' +
               '<p id="region-scope-warning" class="region-scope-warning"></p>' +
+            '<section class="region-scope-card region-proposal-card" aria-labelledby="region-proposal-title"><h3 id="region-proposal-title">Propose a hash region</h3>' +
+            '<p class="region-scope-help">Anyone can propose a NEW named hash region by uploading a GeoJSON file or pasting GeoJSON. The preview draws the exact parsed candidate against the existing approved boundaries, and lists the name, parent and note the record will keep. approval is pending: the proposal becomes a published hash region only after an administrator approves it, and visitors cannot see pending proposals.</p>' +
+            '<form id="region-proposal-form" class="region-proposal-form">' +
+            '<label for="region-proposal-name">Region name</label><input id="region-proposal-name" name="name" type="text" required>' +
+            '<label for="region-proposal-parent">Optional approved parent region</label><select id="region-proposal-parent"><option value="">No parent</option></select>' +
+            '<label for="region-proposal-note">Optional note (max 2000 characters)</label><textarea id="region-proposal-note" name="note" rows="3"></textarea>' +
+            '<label for="region-proposal-paste">Paste GeoJSON</label><textarea id="region-proposal-paste" name="paste" rows="4" spellcheck="false"></textarea>' +
+            '<label for="region-proposal-file">Or choose a GeoJSON file</label><input id="region-proposal-file" name="file" type="file" accept=".json,.geojson,application/json">' +
+            '<button type="button" class="btn-secondary" id="region-proposal-review">Check proposal</button>' +
+            '<button type="button" class="btn-secondary" id="region-proposal-submit">Submit proposal</button>' +
+            '</form>' +
+            '<p id="region-proposal-preview-status" role="status" aria-live="polite" class="region-scope-status">Preview shows the parsed candidate: confirm the name, parent and shape before submitting.</p>' +
+            '<p id="region-proposal-confirmation" role="status" aria-live="polite" class="region-scope-status"></p></section>' +
             '</section>' +
           '</div>' +
         '</section>';
@@ -508,6 +675,9 @@
       element('region-scope-home').addEventListener('change', changeChoice);
       element('region-scope-default').addEventListener('change', changeChoice);
       element('region-scope-list').addEventListener('scroll', updateListAffordance);
+      wireProposalFileInput();
+      element('region-proposal-review').addEventListener('click', function () { reviewProposal(); });
+      element('region-proposal-submit').addEventListener('click', function () { submitProposal(); });
       listResizeHandler = updateListAffordance;
       window.addEventListener('resize', listResizeHandler);
       themeColorHandler = refreshThemeColors;
@@ -524,7 +694,8 @@
       if (listResizeHandler) { window.removeEventListener('resize', listResizeHandler); listResizeHandler = null; }
       if (themeColorHandler) { window.removeEventListener('theme-changed', themeColorHandler); themeColorHandler = null; }
       if (map) { map.remove(); map = null; }
-      marker = null; boundaryLayer = null; rowByName.clear(); colorByName.clear();
+      marker = null; boundaryLayer = null; proposalCandidateLayer = null; rowByName.clear(); colorByName.clear();
+      proposalUploadText = ''; proposalFormSessionKey = '';
     },
   });
 })();

@@ -29,6 +29,7 @@
       '<div style="display:none">' +
         '<label id="regionsScopeCoverageLabel"><input type="checkbox" id="regionsScopeCoverageToggle" checked></label>' +
       '</div>' +
+      '<p class="regions-proposal-link">Need a new area? <a href="#/tools/region-scope">Propose a hash region</a> — the proposal stays private until an administrator approves it.</p>' +
       '<div class="regions-legend" id="regionsLegend" role="region" aria-label="Regions legend">' +
         '<div class="regions-legend-header">' +
           '<span>Regions</span>' +

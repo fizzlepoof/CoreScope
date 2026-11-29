@@ -123,11 +123,13 @@ assert.match(scopeJS, /approval is pending/, 'the form states approval is pendin
 assert.match(scopeJS, /RegionProposalHelpers\.submissionPayload\(/, 'page submits through the shared payload builder');
 assert.match(scopeJS, /fetch\(RegionProposalHelpers\.proposalSubmissionEndpoint/, 'page posts to the public proposal endpoint only');
 assert.match(scopeJS, /method:\s*'POST'/, 'submission is a POST');
-assert.match(scopeJS, /Content-Type: 'application\/json'/, 'submission body is JSON');
+assert.match(scopeJS, /['"]?Content-Type['"]?:\s*'application\/json'/, 'submission body is JSON');
 assert.match(scopeJS, /proposalCandidateLayer/, 'candidate boundary renders on its own preview layer');
 assert.match(scopeJS, /L\.geoJSON\(candidateGeometry/, 'the exact parsed candidate geometry is previewed on the map');
 assert.match(scopeJS, /showBoundaries\(\)[\s\S]{0,200}proposalCandidateLayer|proposalCandidateLayer[\s\S]{0,400}showBoundaries\(\)/, 'existing approved boundaries stay visible for orientation');
 
+assert.match(proposalSource, /crypto\.getRandomValues/, 'the opaque submission key uses the browser CSPRNG when available');
+assert.match(scopeJS, /catch \(error\) \{[\s\S]{0,120}Submission refused[\s\S]{0,120}return;/, 'a payload-cap refusal stops before the fetch');
 assert.doesNotMatch(proposalSource, /localStorage|sessionStorage|navigator\.userAgent|document\.cookie|referrer|fingerprint|ipAddress/i, 'proposal builder stores no visitor identity');
 assert.doesNotMatch(scopeJS, /\/api\/admin\/proposal/, 'the public form never calls the admin moderation surface');
 assert.doesNotMatch(proposalSource, /csrf|adminSessionCookie|adminFromContext/i, 'a visitor submission cannot inherit admin privileges');

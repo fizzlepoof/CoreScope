@@ -2,10 +2,12 @@
 :root {
   --region-scope-auto-lightness: 58%;
   --region-scope-auto-chroma: .17;
+  --region-scope-proposal-color: oklch(62% .16 25);
 }
 html[data-theme="dark"] {
   --region-scope-auto-lightness: 72%;
   --region-scope-auto-chroma: .15;
+  --region-scope-proposal-color: oklch(74% .15 25);
 }
 .region-scope-page { padding: 20px; height: 100%; overflow: auto; }
 .region-scope-header { max-width: 1100px; margin: 0 auto 16px; }
@@ -50,3 +52,11 @@ html[data-theme="dark"] {
   .region-scope-card { padding: 12px; }
   .region-scope-command-head { align-items: flex-start; }
 }
+
+.region-proposal-card { border-left: 5px solid var(--region-scope-proposal-color, var(--accent)); }
+.region-proposal-form { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 10px; align-items: center; margin-top: 10px; }
+.region-proposal-form input, .region-proposal-form select, .region-proposal-form textarea { width: 100%; min-width: 0; padding: 7px 8px; color: var(--text); background: var(--surface-1); border: 1px solid var(--border); border-radius: 5px; font-family: inherit; }
+.region-proposal-form textarea { min-height: 3.2em; }
+.region-proposal-form button { grid-column: 1 / -1; justify-self: start; }
+#region-proposal-preview-status, #region-proposal-confirmation { min-height: 1.5em; margin: 8px 0 0; }
+.region-proposal-confirmation { color: var(--success); }
