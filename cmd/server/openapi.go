@@ -45,6 +45,7 @@ func routeDescriptions() map[string]routeMeta {
 		"GET /api/config/theme":                   {Summary: "Get theme configuration", Description: "Returns color maps, CSS variables, and theme defaults.", Tag: "config"},
 		"GET /api/config/map":                     {Summary: "Get map configuration", Tag: "config"},
 		"GET /api/config/geo-filter":              {Summary: "Get geo-filter configuration", Tag: "config"},
+		"POST /api/proposals/hash-regions":        {Summary: "Propose a new hash-region boundary (visitor submission)", Description: "Public, unauthenticated proposal submission for a NEW named hash region: Polygon/MultiPolygon GeoJSON uploaded or pasted through one bounded server-side parser (Feature/FeatureCollection wrappers accepted, unrelated Feature properties and raw source text stripped before permanent storage). Geometry is validated by the canonical hash-region validators (same Polygon/MultiPolygon topology, overlap and aggregate-work limits as the admin editor); names follow the existing # normalization and 64-character rules. The recorded thread is PENDING and invisible to visitors: it enters the private admin review queue, never the public hash-region set or the ingestor key source, and the response confirmation explicitly states approval is pending. Publication happens only when an administrator approves it.", Tag: "config"},
 
 		// Admin / system
 		"GET /api/health":               {Summary: "Health check", Description: "Returns server health, uptime, and memory stats.", Tag: "admin"},

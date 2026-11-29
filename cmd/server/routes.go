@@ -391,6 +391,12 @@ func (s *Server) RegisterRoutes(r *mux.Router) {
 	r.Handle("/api/admin/hash-regions/export", s.requireAdmin(http.HandlerFunc(s.handleAdminExportHashRegions))).Methods("GET")
 	r.Handle("/api/admin/hash-regions/import", s.requireAdmin(s.requireCSRF(http.HandlerFunc(s.handleAdminImportHashRegions)))).Methods("POST")
 
+	// Public visitor proposal submission (PRO-1427 slice 2): uploaded files
+	// and pasted GeoJSON share this one endpoint/parser. Deliberately NOT
+	// wrapped in requireAdmin — public submissions never inherit admin
+	// privileges; recorded threads live in the pending proposal queue only.
+	r.HandleFunc("/api/proposals/hash-regions", s.handlePublicProposalSubmission).Methods("POST")
+
 	// Packet endpoints
 	r.HandleFunc("/api/packets/observations", s.handleBatchObservations).Methods("POST")
 	r.HandleFunc("/api/packets/timestamps", s.handlePacketTimestamps).Methods("GET")
