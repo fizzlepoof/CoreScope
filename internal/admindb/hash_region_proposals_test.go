@@ -194,6 +194,52 @@ func TestRecordHashRegionProposalFirstReceiptIgnoresChangedHead(t *testing.T) {
 	}
 }
 
+func TestRecordHashRegionProposalReceiptTimestamps(t *testing.T) {
+	store := openTestStore(t)
+	first, err := store.RecordHashRegionProposal("#timestamp", "", proposalNote, proposalGeometry, "timestamp-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created, updated, eventCreated string
+	err = store.db.QueryRow(`SELECT p.created_at, p.updated_at, e.created_at
+		FROM hash_region_proposals p JOIN hash_region_proposal_events e ON e.proposal_id = p.id
+		WHERE p.id = ? AND e.kind = 'submitted'`, first.ProposalID).Scan(&created, &updated, &eventCreated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted := proposalTimestamp(created)
+	if persisted.IsZero() || created != updated || created != eventCreated {
+		t.Fatalf("first submission timestamps not persisted equally: %q %q %q", created, updated, eventCreated)
+	}
+	if !first.SubmittedAt.Equal(persisted) || !first.UpdatedAt.Equal(persisted) {
+		t.Errorf("first receipt timestamps: submitted=%v updated=%v, want persisted %v", first.SubmittedAt, first.UpdatedAt, persisted)
+	}
+	if _, err := store.db.Exec(`UPDATE hash_region_proposals SET updated_at = '2001-02-03T04:05:06Z' WHERE id = ?`, first.ProposalID); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := store.RecordHashRegionProposal("#timestamp", "", proposalNote, proposalGeometry, "timestamp-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replay.ProposalID != first.ProposalID || !replay.SubmittedAt.Equal(persisted) || !replay.UpdatedAt.Equal(persisted) {
+		t.Errorf("replay timestamps: %+v, want original persisted %v", replay, persisted)
+	}
+
+	// Older RFC3339 values may include fractional seconds and an offset.
+	legacy := "2020-02-03T04:05:06.123456789+02:30"
+	if _, err := store.db.Exec(`UPDATE hash_region_proposal_events SET created_at = ? WHERE proposal_id = ? AND kind = 'submitted'`, legacy, first.ProposalID); err != nil {
+		t.Fatal(err)
+	}
+	replay, err = store.RecordHashRegionProposal("#timestamp", "", proposalNote, proposalGeometry, "timestamp-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyTime := proposalTimestamp(legacy)
+	if legacyTime.IsZero() || !replay.SubmittedAt.Equal(legacyTime) || !replay.UpdatedAt.Equal(legacyTime) {
+		t.Errorf("legacy replay timestamps: %+v, want event timestamp %v", replay, legacyTime)
+	}
+}
+
 func TestRecordHashRegionProposalReceiptLookupError(t *testing.T) {
 	store := openTestStore(t)
 	if _, err := store.db.Exec("DROP TABLE hash_region_proposal_events"); err != nil {
