@@ -588,45 +588,40 @@ func (s *Store) ListHashRegions() ([]string, error) {
 // ListHashRegionDefinitions returns all configured scopes and their metadata,
 // alphabetically by scope name.
 func (s *Store) ListHashRegionDefinitions() ([]HashRegionDefinition, error) {
-	rows, err := s.db.Query(`
-		SELECT name, parent_name, description, color, geometry_json
-		FROM hash_regions
-		ORDER BY name ASC`)
-	if err != nil {
-		return nil, fmt.Errorf("query hash region definitions: %w", err)
-	}
-	defer rows.Close()
+	return listHashRegionDefinitions(s.db)
+}
 
-	var out []HashRegionDefinition
-	for rows.Next() {
-		var definition HashRegionDefinition
-		if err := rows.Scan(&definition.Name, &definition.ParentName, &definition.Description, &definition.Color, &definition.GeometryJSON); err != nil {
-			return nil, fmt.Errorf("scan hash region definition: %w", err)
-		}
-		out = append(out, definition)
+// ListHashRegionDefinitionsWithRevision reads the definitions and their save
+// revision from one SQLite snapshot. Reading them separately can pair an
+// older list with a newer token, allowing the next save to erase a publish.
+func (s *Store) ListHashRegionDefinitionsWithRevision() ([]HashRegionDefinition, int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, 0, fmt.Errorf("begin hash region definition snapshot: %w", err)
 	}
-	return out, rows.Err()
+	defer tx.Rollback() //nolint:errcheck // no-op if Commit succeeded
+
+	definitions, err := listHashRegionDefinitions(tx)
+	if err != nil {
+		return nil, 0, err
+	}
+	revision, err := getHashRegionsSaveRevisionTx(tx)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, fmt.Errorf("close hash region definition snapshot: %w", err)
+	}
+	return definitions, revision, nil
 }
 
 // ReplaceHashRegionDefinitions atomically replaces the complete set of scope
 // definitions and bumps the save revision. Callers validate names, parent
 // relationships, and geometry. Test fixtures and bootstrap paths use this;
-// concurrent HTTP saves go through CommitHashRegionDefinitions so a publish
-// that raced the editor's list read becomes a conflict, not an erasure.
+// editor saves use SaveHashRegionDefinitions with an expected revision.
 func (s *Store) ReplaceHashRegionDefinitions(definitions []HashRegionDefinition) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
-	}
-	defer tx.Rollback() //nolint:errcheck // no-op if Commit succeeded
-
-	if err := replaceHashRegionDefinitionsTx(tx, definitions); err != nil {
-		return err
-	}
-	if err := bumpHashRegionsSaveRevisionTx(tx); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := s.SaveHashRegionDefinitions(definitions, nil)
+	return err
 }
 
 // CommitHashRegionDefinitions atomically replaces the complete set of scope
@@ -639,34 +634,48 @@ func (s *Store) ReplaceHashRegionDefinitions(definitions []HashRegionDefinition)
 // On success the revision is bumped inside the same transaction, so every
 // competing editor holding the old token conflicts too.
 func (s *Store) CommitHashRegionDefinitions(definitions []HashRegionDefinition, expectedRev int64) error {
+	_, err := s.SaveHashRegionDefinitions(definitions, &expectedRev)
+	return err
+}
+
+// SaveHashRegionDefinitions replaces the complete set and returns the revision
+// created by that transaction, not the revision of a later publish. A nil
+// expectedRev preserves the legacy unconditional replacement behavior.
+func (s *Store) SaveHashRegionDefinitions(definitions []HashRegionDefinition, expectedRev *int64) (int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("begin commit tx: %w", err)
+		return 0, fmt.Errorf("begin hash region definition save: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op if Commit succeeded
 
-	liveRev, err := getHashRegionsSaveRevisionTx(tx)
-	if err != nil {
-		return err
-	}
-	if liveRev != expectedRev {
-		return ErrHashRegionDefinitionConflict
+	if expectedRev != nil {
+		liveRev, err := getHashRegionsSaveRevisionTx(tx)
+		if err != nil {
+			return 0, err
+		}
+		if liveRev != *expectedRev {
+			return 0, ErrHashRegionDefinitionConflict
+		}
 	}
 	if err := replaceHashRegionDefinitionsTx(tx, definitions); err != nil {
-		return err
+		return 0, err
 	}
 	if err := bumpHashRegionsSaveRevisionTx(tx); err != nil {
-		return err
+		return 0, err
+	}
+	revision, err := getHashRegionsSaveRevisionTx(tx)
+	if err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit hash region definitions: %w", err)
+		return 0, fmt.Errorf("commit hash region definitions: %w", err)
 	}
-	return nil
+	return revision, nil
 }
 
 // GetHashRegionsSaveRevision returns the current save revision token for the
-// hash_regions table. The editor GET surfaces it so a later PUT can prove its
-// list was composed from current state.
+// hash_regions table. Use ListHashRegionDefinitionsWithRevision to pair a
+// token with the corresponding definitions.
 func (s *Store) GetHashRegionsSaveRevision() (int64, error) {
 	return getHashRegionsSaveRevisionTx(s.db)
 }
@@ -696,11 +705,12 @@ func bumpHashRegionsSaveRevisionTx(q execer) error {
 	return nil
 }
 
-// listHashRegionDefinitionsTx reads the complete definition set inside a
-// transaction, ordered by name — the same view ListHashRegionDefinitions
-// exposes outside one.
-func listHashRegionDefinitionsTx(tx *sql.Tx) ([]HashRegionDefinition, error) {
-	rows, err := tx.Query(`
+type queryer interface {
+	Query(query string, args ...interface{}) (*sql.Rows, error)
+}
+
+func listHashRegionDefinitions(q queryer) ([]HashRegionDefinition, error) {
+	rows, err := q.Query(`
 		SELECT name, parent_name, description, color, geometry_json
 		FROM hash_regions
 		ORDER BY name ASC`)
@@ -729,7 +739,7 @@ func (s *Store) ReplaceHashRegionDefinitionsIfUnchanged(definitions, expected []
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op if Commit succeeded
 
-	current, err := listHashRegionDefinitionsTx(tx)
+	current, err := listHashRegionDefinitions(tx)
 	if err != nil {
 		return err
 	}
