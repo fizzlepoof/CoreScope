@@ -120,6 +120,7 @@ func validatePassword(password string) error {
 // Store wraps a read-write SQLite connection dedicated to admin.db.
 type Store struct {
 	db               *sql.DB
+	path             string
 	passwordComparer func([]byte, []byte) error
 }
 
@@ -157,7 +158,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("ensure admin db schema: %w", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, path: path}, nil
 }
 
 // Close closes the underlying database connection.

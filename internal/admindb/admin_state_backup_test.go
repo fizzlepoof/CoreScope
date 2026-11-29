@@ -146,10 +146,13 @@ func seedPopulatedAdminState(t *testing.T, store *Store) string {
 	if _, err := store.ReopenHashRegionProposal(id, 2, 8, "admin-two"); err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	if err := store.RedactHashRegionProposalNote(id, 3, "visitor note contained an email address", 7, "admin-one"); err != nil {
+	// Head redaction participates in conflict handling (finding 5): masking
+	// the live note advances the revision, so the correction below targets
+	// the post-mask revision and the pre-mask correction would conflict.
+	if err := store.RedactHashRegionProposalNote(id, 2, "visitor note contained an email address", 7, "admin-one"); err != nil {
 		t.Fatalf("head redaction: %v", err)
 	}
-	if _, err := store.ReviseHashRegionProposal(id, 4, "#backup-history", "#parent-region", "clean replacement note", correctedGeometry, 8, "admin-two"); err != nil {
+	if _, err := store.ReviseHashRegionProposal(id, 3, "#backup-history", "#parent-region", "clean replacement note", correctedGeometry, 8, "admin-two"); err != nil {
 		t.Fatalf("clean correction after redaction: %v", err)
 	}
 	return sessionToken
@@ -339,6 +342,11 @@ func TestRestoreAdminStateBackupRejectsNonAdminSnapshot(t *testing.T) {
 	}
 	if _, err := db.Exec("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)"); err != nil {
 		t.Fatalf("create unrelated table: %v", err)
+	}
+	// A populated but schema-incomplete database must also be refused, not
+	// just an empty or header-invalid file.
+	if _, err := db.Exec("INSERT INTO unrelated (id) VALUES (1)"); err != nil {
+		t.Fatalf("populate unrelated table: %v", err)
 	}
 	db.Close()
 
