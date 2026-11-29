@@ -19,6 +19,7 @@
   var proposalLiveSubmissionSnapshot = '';
   var proposalUploadReadSeq = 0;
   var themeColorHandler = null;
+  var submissionFailurePrefix = 'Submission failed: ';
 
   // County picker state
   var countyFeatures = [];
@@ -598,14 +599,14 @@
         var message = body && body.error ? String(body.error) : '';
         confirmation.textContent = '';
         if (submittedSnapshot === proposalFormSnapshot()) reviewedProposalSnapshot = submittedSnapshot;
-        status.textContent = 'Submission failed: ' +
+        status.textContent = submissionFailurePrefix +
           RegionProposalHelpers.visitorSubmissionError(response.status, message);
       });
     }).catch(function (error) {
       if (!completionOwnsPage()) return;
       proposalLiveSubmissionSnapshot = '';
       if (submittedSnapshot === proposalFormSnapshot()) reviewedProposalSnapshot = submittedSnapshot;
-      status.textContent = 'Submission failed: ' + RegionProposalHelpers.visitorSubmissionError(0, error.message);
+      status.textContent = submissionFailurePrefix + RegionProposalHelpers.visitorSubmissionError(0, error.message);
     });
   }
 
@@ -614,9 +615,10 @@
   }
 
   function reportFallbackUpload(message) {
-    if (!proposalLiveSubmissionSnapshot && !element('propose-confirmation').textContent) {
-      element('propose-status').textContent = message;
-    }
+    var status = element('propose-status');
+    if (proposalLiveSubmissionSnapshot || element('propose-confirmation').textContent ||
+        status.textContent.indexOf(submissionFailurePrefix) === 0) return;
+    status.textContent = message;
   }
 
   function wireProposalFileInput() {
