@@ -1258,6 +1258,26 @@
         if (draft && draft.value === submittedDraft) draft.value = '';
         setProposalDecisionStatus(result.status ? core.proposalDecisionText(result) : (result.confirmation || 'Moderation saved.'));
         history = refreshProposalAfterWrite(review, action, body, result, submittedFields, redactedEvent);
+      } else if (action === 'redact' && result.proposalId === body.proposalId &&
+        Number(result.revision) === body.expectedRevision + 1) {
+        // A head mask is confirmed against the exact submitted revision. It
+        // can outlive the view object that initiated the write, just like an
+        // event mask; never overwrite a newer head or another active write.
+        var currentHeadReview = proposalReview;
+        if (currentHeadReview && currentHeadReview.proposal.proposalId === body.proposalId &&
+          !currentHeadReview.writing) {
+          var currentHeadProposal = currentHeadReview.proposal;
+          var headIsNewer = Number(currentHeadProposal.revision) > body.expectedRevision;
+          if (!headIsNewer && Number(currentHeadProposal.revision) === body.expectedRevision) {
+            var maskedHead = Object.assign({}, currentHeadProposal, result, { note: '', noteRedacted: true });
+            renderSelectedProposal(currentHeadReview, maskedHead);
+          }
+          if (!headIsNewer) setProposalDecisionStatus(result.status ? core.proposalDecisionText(result) : 'Moderation saved.');
+          var headOffset = currentHeadReview.historyRequest ? currentHeadReview.historyRequest.offset :
+            (currentHeadReview.page ? currentHeadReview.page.offset : 0);
+          renderProposalHistory(currentHeadReview, []);
+          history = loadProposalHistory(currentHeadReview, headOffset);
+        }
       } else if (action === 'redact-event' && result.redacted && result.eventId === body.eventId) {
         // A successful mask belongs to the proposal, not only the view object
         // that started the POST. Reopening the same thread creates a new review
