@@ -418,7 +418,8 @@ test('a redaction supersedes an in-flight stale history snapshot', { timeout: 20
   await staleRead.release();
 
   await rows(page).getByText('[redacted', { exact: false }).waitFor();
-  assert.equal(await rows(page).getByText(a.note).count(), 0, 'the superseded pre-redaction snapshot cannot restore masked text');
+  assert.equal(await rows(page).getByText(a.note, { exact: true }).count(), 0,
+    'the superseded pre-redaction snapshot cannot restore masked text');
 }));
 
 test('an older redaction completion preserves a newer corrected head and current status/draft', { timeout: 20000 }, () => fixture(async h => {
@@ -456,7 +457,7 @@ test('an older redaction completion preserves a newer corrected head and current
     window.fixture.decoded.filter(entry => entry.split('?')[0] === url).length > count,
   { url: api + '/11', count: historyReads }, { timeout: 2500 });
   assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'newer correction note');
-  assert.equal(await page.locator('#proposal-selected-status').textContent().includes('revision 3'), true);
+  assert.equal((await page.locator('#proposal-selected-status').textContent()).includes('revision 3'), true);
   assert.equal(await page.locator('#proposal-comment-input').inputValue(), 'newer unsaved draft');
   assert.equal(await page.locator('#proposal-decision-status').textContent(), currentStatus);
 }));

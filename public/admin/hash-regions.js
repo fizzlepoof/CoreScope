@@ -1255,22 +1255,25 @@
       } else if (action === 'redact-event' && result.redacted && result.eventId === body.eventId) {
         // A successful mask belongs to the proposal, not only the view object
         // that started the POST. Reopening the same thread creates a new review
-        // object; reconcile it only when it has no newer work in flight.
+        // object; supersede its older history read at the same offset.
         var current = proposalReview;
         if (current && current.proposal.proposalId === body.proposalId &&
-          !current.writing && !current.historyRequest) {
+          !current.writing) {
           var currentHead = Object.assign({}, current.proposal);
-          if ((redactedEvent.kind === 'submitted' || redactedEvent.kind === 'revision') &&
-            redactedEvent.revision === body.expectedRevision && !currentHead.noteRedacted) {
+          var newerHead = Number(currentHead.revision) > body.expectedRevision;
+          if (!newerHead && (redactedEvent.kind === 'submitted' || redactedEvent.kind === 'revision') &&
+            redactedEvent.revision === body.expectedRevision && Number(currentHead.revision) === body.expectedRevision &&
+            !currentHead.noteRedacted) {
             currentHead.note = '';
             currentHead.noteRedacted = true;
-            currentHead.revision = Math.max(Number(currentHead.revision) || 0, body.expectedRevision + 1);
+            currentHead.revision = body.expectedRevision + 1;
+            renderSelectedProposal(current, currentHead);
           }
           current.event = null;
-          renderSelectedProposal(current, currentHead);
-          setProposalDecisionStatus(result.confirmation || 'Moderation saved.');
+          if (!newerHead) setProposalDecisionStatus(result.confirmation || 'Moderation saved.');
+          var offset = current.historyRequest ? current.historyRequest.offset : (current.page ? current.page.offset : 0);
           renderProposalHistory(current, []);
-          history = loadProposalHistory(current, current.page ? current.page.offset : 0);
+          history = loadProposalHistory(current, offset);
         }
       }
       var queue = loadProposalQueue().then(function (page) {
