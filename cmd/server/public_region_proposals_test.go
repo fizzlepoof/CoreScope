@@ -350,6 +350,57 @@ func TestHandlePublicProposalSubmissionRejectsInvalidGeometry(t *testing.T) {
 	}
 }
 
+func TestHandlePublicProposalRetryAfterParentRemoval(t *testing.T) {
+	srv := newTestAdminServer(t)
+	if err := srv.admin.ReplaceHashRegionDefinitions([]admindb.HashRegionDefinition{{Name: "#parent"}}); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"name":"retired parent child","parentName":"#parent","geometry":` + barePolygonA() + `,"submissionKey":"fixture-replay-key"}`
+	first := submitPublicProposal(t, srv, body)
+	if first.Code != http.StatusOK {
+		t.Fatalf("submit with an approved parent: %d %s", first.Code, first.Body)
+	}
+	if err := srv.admin.ReplaceHashRegionDefinitions(nil); err != nil {
+		t.Fatal(err)
+	}
+	retry := submitPublicProposal(t, srv, body)
+	if retry.Code != http.StatusOK || retry.Body.String() != first.Body.String() {
+		t.Fatalf("exact retry must preserve the original acknowledgement after parent removal: %d %s", retry.Code, retry.Body)
+	}
+	newBody := strings.Replace(body, "retired parent child", "another child", 1)
+	if fresh := submitPublicProposal(t, srv, newBody); fresh.Code != http.StatusBadRequest {
+		t.Fatalf("a new payload cannot use the retired parent: %d %s", fresh.Code, fresh.Body)
+	}
+}
+
+func TestHandlePublicProposalRetryAfterVisitorNoteRedaction(t *testing.T) {
+	srv := newTestAdminServer(t)
+	body := `{"name":"redacted note bay","note":"fixture note","geometry":` + barePolygonA() + `,"submissionKey":"fixture-redaction-key"}`
+	first := submitPublicProposal(t, srv, body)
+	if first.Code != http.StatusOK {
+		t.Fatalf("submit with a note: %d %s", first.Code, first.Body)
+	}
+	var receipt publicRegionProposalSubmissionResponse
+	if err := json.Unmarshal(first.Body.Bytes(), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	events, err := srv.admin.ListHashRegionProposalEvents(receipt.ProposalID, 10, 0)
+	if err != nil || len(events) != 1 || events[0].Kind != "submitted" {
+		t.Fatalf("load initial submission event: %+v (%v)", events, err)
+	}
+	if err := srv.admin.RedactHashRegionProposalEvent(events[0].ProposalEventID, "fixture redaction", 0, "fixture admin"); err != nil {
+		t.Fatal(err)
+	}
+	retry := submitPublicProposal(t, srv, body)
+	if retry.Code != http.StatusOK || retry.Body.String() != first.Body.String() {
+		t.Fatalf("exact retry must preserve the original acknowledgement after note redaction: %d %s", retry.Code, retry.Body)
+	}
+	newBody := strings.Replace(body, "fixture note", "different note", 1)
+	if fresh := submitPublicProposal(t, srv, newBody); fresh.Code != http.StatusBadRequest {
+		t.Fatalf("an edited note must not acknowledge a different pending payload: %d %s", fresh.Code, fresh.Body)
+	}
+}
+
 func TestHandlePublicProposalSubmissionRejectsUnknownParent(t *testing.T) {
 	srv := newTestAdminServer(t)
 	store := srv.admin
