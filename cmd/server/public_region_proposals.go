@@ -255,6 +255,14 @@ func cleanPublicRegionProposalSubmission(
 // thread lands in the pending proposal queue and cannot become an approved
 // hash region until an administrator approves it (slice 3 moderation).
 func (s *Server) handlePublicProposalSubmission(w http.ResponseWriter, r *http.Request) {
+	// PRO-1427 finding 10: bounded anonymous admission runs BEFORE any
+	// expensive geometry parsing/validation. Refusals store nothing and leak
+	// no visitor identity; the 1 MiB read cap stays in front either way.
+	if !s.publicProposalAdmit(r) {
+		writeError(w, http.StatusTooManyRequests,
+			"too many anonymous proposal submissions — please try again later")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxPublicProposalRequestBytes)
 	var body publicRegionProposalRequest
 	decoder := json.NewDecoder(r.Body)

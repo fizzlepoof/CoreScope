@@ -92,10 +92,19 @@ func TestPublicProposalRateLimitDoesNotPersistVisitorIdentity(t *testing.T) {
 
 func TestPublicProposalRateLimitKeepsEnforcingAtPendingCapacity(t *testing.T) {
 	srv := newTestAdminServer(t)
+	// This test isolates the capacity gate: the bounded reset hook stands in
+	// for window expiry between admission-budget groups, so the only refusal
+	// path under test stays pending capacity itself.
+	srv.resetPublicProposalAdmission()
 	const pendingCap = 200
 	for i := 0; i < pendingCap; i++ {
-		name := fmt.Sprintf("cap %03d", i)
+		// "cap" would normalize to "#cap"; keep every name distinct after the
+		// '#' prefix or the canonical duplicate-name check fires first.
+		name := fmt.Sprintf("capacity %03d", i)
 		key := fmt.Sprintf("cap-key-%03d", i)
+		if i%publicProposalAdmissionMaxSource == 0 {
+			srv.resetPublicProposalAdmission()
+		}
 		w := submitPublicProposal(t, srv, proposalPayload(name, barePolygonA(), key))
 		if w.Code != http.StatusOK {
 			t.Fatalf("fill submission %d: want 200, got %d: %s", i, w.Code, w.Body.String())
@@ -107,6 +116,8 @@ func TestPublicProposalRateLimitKeepsEnforcingAtPendingCapacity(t *testing.T) {
 	}
 	// A fresh candidate identity beyond capacity must still be refused —
 	// capacity protection keeps working when admission would otherwise pass.
+	// Admission is reset first so the refusal can only come from capacity.
+	srv.resetPublicProposalAdmission()
 	w := submitPublicProposal(t, srv, proposalPayload("beyond cap", barePolygonA(), "cap-key-fresh"))
 	if w.Code != http.StatusTooManyRequests {
 		t.Errorf("at-capacity submission with a fresh key: want 429, got %d: %s", w.Code, w.Body.String())
@@ -119,14 +130,24 @@ func TestPublicProposalRateLimitKeepsEnforcingAtPendingCapacity(t *testing.T) {
 
 func TestPublicProposalRateLimitExpiresAndAllowsMore(t *testing.T) {
 	srv := newTestAdminServer(t)
-	w := submitPublicProposal(t, srv, proposalPayload("expiry bay", barePolygonA(), "expiry-key"))
-	if w.Code != http.StatusOK {
-		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+	// Exhaust one source's short-lived budget with distinct names/keys.
+	for i := 0; i < 6; i++ {
+		w := submitPublicProposal(t, srv,
+			proposalPayload(fmt.Sprintf("expiry %d", i), barePolygonA(), fmt.Sprintf("expiry-key-%d", i)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("fill %d: want 200, got %d: %s", i, w.Code, w.Body.String())
+		}
 	}
+	throttled := submitPublicProposal(t, srv, proposalPayload("expiry locked", barePolygonA(), "expiry-key-lock"))
+	if throttled.Code != http.StatusTooManyRequests {
+		t.Fatalf("within-window saturated source: want 429, got %d: %s", throttled.Code, throttled.Body.String())
+	}
+	// The bounded reset hook stands in for window expiry: the same coarse
+	// source must be admitted again once the short-lived state is gone.
 	srv.resetPublicProposalAdmission()
-	w2 := submitPublicProposal(t, srv, proposalPayload("second bay", barePolygonA(), "second-key"))
-	if w2.Code != http.StatusOK {
-		t.Fatalf("after admission-window expiry want 200, got %d: %s", w2.Code, w2.Body.String())
+	after := submitPublicProposal(t, srv, proposalPayload("after expiry", barePolygonA(), "expiry-key-after"))
+	if after.Code != http.StatusOK {
+		t.Fatalf("after admission-window expiry want 200, got %d: %s", after.Code, after.Body.String())
 	}
 }
 
@@ -148,8 +169,10 @@ func TestPublicProposalRateLimitDoesNotThrottleRejectedNameResubmission(t *testi
 		queue[0].ProposalID, queue[0].Revision, "parked", 1, "admin"); rejectErr != nil {
 		t.Fatalf("reject first thread: %v", rejectErr)
 	}
-	// Product rule 1: a rejected name may be proposed again. A short-lived
-	// admission window must never lock that legitimate resubmission out.
+	// Product rule 1: a rejected name may be proposed again. Admission is
+	// reset first (window expiry) so the only thing that could refuse this
+	// legitimate resubmission is a limiter that wrongly locks rejected names.
+	srv.resetPublicProposalAdmission()
 	resubmit := submitPublicProposal(t, srv, proposalPayload("recycled bay", barePolygonA(), "recycle-key-3"))
 	if resubmit.Code != http.StatusOK {
 		t.Errorf("resubmitting a rejected name within the admission window: want 200, got %d: %s",

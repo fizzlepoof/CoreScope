@@ -70,6 +70,11 @@ type Server struct {
 	commit    string
 	buildTime string
 
+	// publicProposalAdmission is the short-lived anonymous submission limiter
+	// (PRO-1427 finding 10): coarse-class keys, counts and timestamps only,
+	// never persisted. Zero-value ready for tests that build Server directly.
+	publicProposalAdmission publicProposalAdmissionTable
+
 	// admin is the read-write store for admin accounts/sessions (admin.db).
 	// This is the server's own database — separate from the read-only
 	// meshcore.db — so it does not affect the read-only invariant enforced
