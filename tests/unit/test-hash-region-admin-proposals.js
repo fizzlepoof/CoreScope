@@ -103,11 +103,11 @@ function adminHarness(historyResponse) {
       classList: { toggle() {}, add() {}, remove() {} },
       textContent: '',
       setAttribute() {}, getAttribute() { return ''; },
-      querySelector() { return element(); }, querySelectorAll() { return []; },
+      querySelector(selector) { return selector === '.is-selected' ? null : element(); }, querySelectorAll() { return []; },
       addEventListener(type, callback) { handlers[type] = callback; },
       fire(type, event = {}) { if (handlers[type]) handlers[type](event); },
-      appendChild(child) { this.children.push(child); },
-      removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
+      appendChild(child) { child.parentNode = this; this.children.push(child); },
+      removeChild(child) { child.parentNode = null; this.children.splice(this.children.indexOf(child), 1); },
       get firstChild() { return this.children[0]; },
       get options() { return this.children; },
     }, seed || {});
@@ -133,7 +133,7 @@ function adminHarness(historyResponse) {
   function respond(body) {
     return { ok: true, status: 200, json() { return Promise.resolve(body); } };
   }
-  const HISTORY_PAGE = { total: 1, events: [
+  const HISTORY_PAGE = { proposalId: 4, total: 1, offset: 0, limit: 100, hasMore: false, events: [
     { eventId: 1, proposalId: 4, revision: 1, kind: 'submitted', actorType: 'visitor', actorLabel: '',
       note: 'visitor source note', redacted: false, snapshotName: '#new bay' },
   ] };
@@ -216,7 +216,7 @@ async function adminRegression(name, test) {
 
     const rows = h.control('proposal-history-list').children;
     assert.equal(rows.length, 1, 'A must not append to the selected window');
-    assert.equal(rows[0].children[2].textContent, 'event from B');
+    assert.equal(rows[0].children[0].children[2].textContent, 'event from B');
     rows[0].fire('click');
     h.control('proposal-redact-reason').value = 'fixture reason';
     h.control('proposal-event-redact-btn').fire('click');
@@ -345,11 +345,11 @@ function failingAdminHarness(failPaths) {
       classList: { toggle() {}, add() {}, remove() {} },
       textContent: '',
       setAttribute() {}, getAttribute() { return ''; },
-      querySelector() { return element(); }, querySelectorAll() { return []; },
+      querySelector(selector) { return selector === '.is-selected' ? null : element(); }, querySelectorAll() { return []; },
       addEventListener(type, callback) { handlers[type] = callback; },
       fire(type, event = {}) { if (handlers[type]) handlers[type](event); },
-      appendChild(child) { this.children.push(child); },
-      removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
+      appendChild(child) { child.parentNode = this; this.children.push(child); },
+      removeChild(child) { child.parentNode = null; this.children.splice(this.children.indexOf(child), 1); },
       get firstChild() { return this.children[0]; },
       get options() { return this.children; },
     }, seed || {});
@@ -375,7 +375,7 @@ function failingAdminHarness(failPaths) {
   function respond(body) {
     return { ok: true, status: 200, json() { return Promise.resolve(body); } };
   }
-  const HISTORY_PAGE = { total: 1, events: [
+  const HISTORY_PAGE = { proposalId: 4, total: 1, offset: 0, limit: 100, hasMore: false, events: [
     { eventId: 1, proposalId: 4, revision: 1, kind: 'submitted', actorType: 'visitor', actorLabel: '',
       note: 'visitor source note', redacted: false, snapshotName: '#new bay' },
   ] };

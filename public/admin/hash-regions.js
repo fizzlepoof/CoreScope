@@ -196,10 +196,11 @@
     return [String(event.kind || ''), String(event.actorLabel || ''), proposalEventTombstone(event)];
   }
 
-  function proposalHistoryPath(proposalId) {
+  function proposalHistoryPath(proposalId, offset, limit) {
     var id = String(proposalId == null ? '' : proposalId);
     if (!/^\d+$/.test(id)) throw new Error('Proposal history requires a numeric thread id.');
-    return '/api/admin/proposals/hash-regions/' + id;
+    var path = '/api/admin/proposals/hash-regions/' + id;
+    return offset > 0 ? path + '?limit=' + Number(limit) + '&offset=' + Number(offset) : path;
   }
 
   // PRO-1427 finding 6: the queue window must stay reachable for decided
@@ -216,30 +217,11 @@
     return path;
   }
 
-  // History is paginated: a page that stops short of total must be followed
-  // by the next window, never silently dropped.
-  function proposalHistoryHasMore(page) {
-    page = page || {};
-    return !!page.hasMore;
-  }
-
   function proposalQueueHasMore(queue) {
     queue = queue || {};
     if (typeof queue.hasMore === 'boolean') return queue.hasMore;
     var shown = Number(queue.offset || 0) + (queue.proposals ? queue.proposals.length : 0);
     return shown < Number(queue.total || 0);
-  }
-
-  function proposalHistoryNextPath(proposalId, page) {
-    page = page || {};
-    var taken = Number(page.offset || 0) + (page.events ? page.events.length : 0);
-    return proposalHistoryPath(proposalId) + '?limit=' + Number(page.limit || 100) + '&offset=' + taken;
-  }
-
-  function proposalHistoryContinuationLabel(page) {
-    page = page || {};
-    var shown = Number(page.offset || 0) + (page.events ? page.events.length : 0);
-    return 'Load earlier events (' + shown + ' of ' + Number(page.total || 0) + ' shown)';
   }
 
   function proposalQueueFilterLabel(status) {
@@ -283,9 +265,6 @@
     proposalHistoryPath: proposalHistoryPath,
     proposalQueuePath: proposalQueuePath,
     proposalQueueHasMore: proposalQueueHasMore,
-    proposalHistoryHasMore: proposalHistoryHasMore,
-    proposalHistoryNextPath: proposalHistoryNextPath,
-    proposalHistoryContinuationLabel: proposalHistoryContinuationLabel,
     proposalQueueFilterLabel: proposalQueueFilterLabel,
     proposalActionPath: proposalActionPath,
     proposalDecisionText: proposalDecisionText,
@@ -358,15 +337,20 @@
   var proposalEventRedactBtn = document.getElementById('proposal-event-redact-btn');
   var proposalDecisionStatus = document.getElementById('proposal-decision-status');
   var proposalCommentForm = document.getElementById('proposal-comment-form');
+  var proposalCommentBtn = document.getElementById('proposal-comment-btn');
   var proposalCommentInput = document.getElementById('proposal-comment-input');
   var proposalHistoryStatus = document.getElementById('proposal-history-status');
   var proposalHistoryList = document.getElementById('proposal-history-list');
   var proposalHistoryMoreBtn = document.getElementById('proposal-history-more-btn');
-  var selectedProposal = null;
-  var expectedRevision = 0;
-  var selectedEvent = null;
+  var proposalHistoryBackBtn = document.getElementById('proposal-history-back-btn');
+  var proposalHistoryRetryBtn = document.getElementById('proposal-history-retry-btn');
+  var proposalHistoryGeometryStatus = document.getElementById('proposal-history-geometry-status');
+  var proposalFields = [proposalReviseName, proposalReviseParent, proposalReviseNote, proposalReviseGeometry];
+  var proposalReview = null;
   var approvedBoundaries = [];
   var proposalLayer = null;
+  var proposalHistoryLayer = null;
+  var proposalComparisonBounds = null;
 
   function payloadObject() {
     return { hashRegionDefinitions: definitions.map(function (definition) {
@@ -398,12 +382,12 @@
     return { 'X-CSRF-Token': getCookie('corescope_admin_csrf') };
   }
 
-  function fetchJSON(url, opts) {
+  function fetchJSON(url, opts, ownsRequest) {
     opts = opts || {};
     var headers = Object.assign({}, opts.headers, csrfHeaders());
     return fetch(url, Object.assign({ credentials: 'same-origin' }, opts, { headers: headers })).then(function (response) {
       if (response.status === 401) {
-        window.location.href = '/admin/login';
+        if (!ownsRequest || ownsRequest()) window.location.href = '/admin/login';
         throw new Error('not logged in');
       }
       return response.json().then(function (body) {
@@ -937,7 +921,7 @@
     (queue.proposals || []).forEach(function (proposal) {
       var card = document.createElement('article');
       card.className = 'proposal-thread-card' + (proposal.status === 'pending' ? '' : ' is-decided');
-      if (selectedProposal && selectedProposal.proposalId === proposal.proposalId) card.classList.add('is-selected');
+      if (proposalReview && proposalReview.proposal.proposalId === proposal.proposalId) card.classList.add('is-selected');
       var head = document.createElement('div');
       head.className = 'proposal-thread-head';
       var title = document.createElement('strong');
@@ -962,222 +946,326 @@
     });
   }
 
-  var proposalQueueWindow = { status: 'pending', offset: 0, shown: 0, total: 0 };
+  var proposalQueueWindow = { status: 'pending', shown: 0 };
+  var proposalQueueGeneration = 0;
 
   function loadProposalQueue() {
     var status = proposalQueueFilter && proposalQueueFilter.value ? proposalQueueFilter.value : 'pending';
-    return fetchJSON(core.proposalQueuePath(status)).then(function (queue) {
+    var generation = ++proposalQueueGeneration;
+    function ownsQueue() { return generation === proposalQueueGeneration; }
+    return fetchJSON(core.proposalQueuePath(status), null, ownsQueue).then(function (queue) {
+      if (!ownsQueue()) return;
       proposalQueueWindow.status = status;
       proposalQueueWindow.shown = (queue.proposals || []).length;
-      proposalQueueWindow.total = Number(queue.total || 0);
       proposalQueueStatus.textContent = core.proposalQueueSummary(queue);
       approvedBoundaries = queue.approved || [];
       renderProposalRows(queue);
       if (proposalQueueMoreBtn) {
         proposalQueueMoreBtn.hidden = !core.proposalQueueHasMore(queue);
       }
-      refreshParentOptions();
+      refreshParentOptions(proposalReviseParent.value);
+      return queue;
     }).catch(function (error) {
-      if (error.message === 'not logged in') throw error;
+      if (!ownsQueue() || error.message === 'not logged in') return;
       proposalQueueStatus.textContent = 'Proposal queue unavailable: ' + (error.message || String(error));
     });
   }
 
-  function refreshParentOptions() {
-    var selected = proposalReviseParent.value;
+  function refreshParentOptions(selected) {
     while (proposalReviseParent.firstChild) proposalReviseParent.removeChild(proposalReviseParent.firstChild);
     var none = document.createElement('option');
     none.value = '';
     none.textContent = 'No parent';
     proposalReviseParent.appendChild(none);
+    var available = !selected;
     approvedBoundaries.forEach(function (region) {
       if (proposalReviseName.value && region.name === proposalReviseName.value) return;
       var option = document.createElement('option');
       option.value = region.name;
       option.textContent = region.name;
       proposalReviseParent.appendChild(option);
+      if (option.value === selected) available = true;
     });
-    Array.prototype.some.call(proposalReviseParent.options, function (option) {
-      if (option.value === selected) { option.selected = true; return true; }
-      return false;
-    });
+    if (!available) {
+      var unavailable = document.createElement('option');
+      unavailable.value = selected;
+      unavailable.textContent = selected + ' (unavailable)';
+      unavailable.disabled = true;
+      proposalReviseParent.appendChild(unavailable);
+    }
+    proposalReviseParent.value = selected;
   }
 
-  function renderProposalHistory(events) {
+  function canRedactProposalEvent(review) {
+    return review && review === proposalReview && !review.writing && !review.historyRequest && review.event &&
+      review.event.proposalId === review.proposal.proposalId && !review.event.redacted;
+  }
+
+  function renderProposalHistory(review, events, selectedEventId) {
     while (proposalHistoryList.firstChild) proposalHistoryList.removeChild(proposalHistoryList.firstChild);
-    selectedEvent = null;
-    proposalEventRedactBtn.disabled = true;
+    review.event = null;
+    var selectPrevious;
     events.forEach(function (event) {
+      if (!event || event.proposalId !== review.proposal.proposalId || !Number.isSafeInteger(event.eventId) || event.eventId <= 0) return;
       var item = document.createElement('li');
-      item.addEventListener('click', function () {
-        Array.prototype.forEach.call(proposalHistoryList.children, function (row) { row.classList.remove('is-selected'); });
+      var select = document.createElement('button');
+      select.type = 'button';
+      select.setAttribute('aria-pressed', 'false');
+      function selectEvent() {
+        if (review !== proposalReview || review.historyRequest || item.parentNode !== proposalHistoryList) return;
+        var previous = proposalHistoryList.querySelector('.is-selected');
+        if (previous) {
+          previous.classList.remove('is-selected');
+          previous.firstChild.setAttribute('aria-pressed', 'false');
+        }
         item.classList.add('is-selected');
-        selectedEvent = event;
-        proposalEventRedactBtn.disabled = !selectedProposal || selectedEvent.redacted;
-      });
+        select.setAttribute('aria-pressed', 'true');
+        review.event = event;
+        proposalEventRedactBtn.disabled = !canRedactProposalEvent(review);
+        renderProposalHistoryGeometry(event);
+      }
+      item.addEventListener('click', selectEvent);
+      if (event.eventId === selectedEventId) selectPrevious = selectEvent;
       var view = core.proposalEventView(event);
       var kind = document.createElement('span');
       kind.className = 'proposal-history-kind';
       kind.textContent = view[0] + ' · r' + event.revision;
-      item.appendChild(kind);
+      select.appendChild(kind);
       var actor = document.createElement('span');
       actor.className = 'proposal-history-actor';
       actor.textContent = (event.actorType === 'admin' ? view[1] : 'visitor') + ' · ' + String(event.snapshotName || '');
-      item.appendChild(actor);
+      select.appendChild(actor);
       var note = document.createElement('span');
       note.className = 'proposal-history-note';
       note.textContent = view[2];
-      item.appendChild(note);
+      select.appendChild(note);
+      item.appendChild(select);
       proposalHistoryList.appendChild(item);
     });
-  }
-
-  var proposalHistoryWindow = { proposalId: null, events: [], offset: 0, limit: 100, total: 0 };
-
-  function renderProposalHistoryWindow(page) {
-    proposalHistoryWindow.events = proposalHistoryWindow.events.concat(page.events || []);
-    proposalHistoryWindow.offset = Number(page.offset || 0) + (page.events || []).length;
-    proposalHistoryWindow.limit = Number(page.limit || proposalHistoryWindow.limit);
-    proposalHistoryWindow.total = Number(page.total || 0);
-    renderProposalHistory(proposalHistoryWindow.events);
-    proposalHistoryStatus.textContent = 'Thread history: ' + proposalHistoryWindow.total +
-      ' permanent events, ' + proposalHistoryWindow.events.length + ' shown.';
-    if (proposalHistoryMoreBtn) {
-      var more = core.proposalHistoryHasMore(page);
-      proposalHistoryMoreBtn.hidden = !more;
-      if (more) proposalHistoryMoreBtn.textContent = core.proposalHistoryContinuationLabel(page);
+    if (selectPrevious) selectPrevious();
+    else {
+      proposalEventRedactBtn.disabled = true;
+      renderProposalHistoryGeometry(null);
     }
   }
 
-  function loadProposalHistory(proposalId) {
-    proposalHistoryWindow = { proposalId: proposalId, events: [], offset: 0, limit: 100, total: 0 };
-    if (proposalHistoryMoreBtn) proposalHistoryMoreBtn.hidden = true;
-    return fetchJSON(core.proposalHistoryPath(proposalId)).then(function (page) {
-      renderProposalHistoryWindow(page);
-    }).catch(function (error) {
-      proposalHistoryStatus.textContent = 'History unavailable: ' + (error.message || String(error));
+  function updateProposalHistoryControls(review) {
+    var page = review.page;
+    proposalHistoryBackBtn.hidden = !page || page.offset === 0;
+    proposalHistoryMoreBtn.hidden = !page || !page.hasMore;
+    proposalHistoryRetryBtn.hidden = review.retryOffset == null;
+    [proposalHistoryBackBtn, proposalHistoryMoreBtn, proposalHistoryRetryBtn].forEach(function (button) {
+      button.disabled = !!review.historyRequest;
     });
+    proposalEventRedactBtn.disabled = !canRedactProposalEvent(review);
   }
 
-  function loadMoreProposalHistory() {
-    if (proposalHistoryWindow.proposalId == null) return Promise.resolve();
-    return fetchJSON(core.proposalHistoryNextPath(
-      proposalHistoryWindow.proposalId,
-      { offset: proposalHistoryWindow.offset, limit: proposalHistoryWindow.limit, total: proposalHistoryWindow.total, events: [] }
-    )).then(function (page) {
-      renderProposalHistoryWindow(page);
+  function loadProposalHistory(review, offset, selectedEventId) {
+    var request = { offset: offset };
+    var proposalId = review.proposal.proposalId;
+    function ownsHistory() { return review === proposalReview && review.historyRequest === request; }
+    review.historyRequest = request;
+    review.retryOffset = null;
+    proposalHistoryStatus.textContent = 'Loading thread history…';
+    updateProposalHistoryControls(review);
+    return fetchJSON(core.proposalHistoryPath(proposalId, offset, review.page && review.page.limit), null, ownsHistory).then(function (page) {
+      if (!ownsHistory()) return;
+      if (page.proposalId !== proposalId || page.offset !== offset || !Array.isArray(page.events)) {
+        throw new Error('Unexpected history page.');
+      }
+      var events = page.events;
+      review.page = { offset: offset, limit: page.limit, end: offset + events.length, hasMore: page.hasMore };
+      review.historyRequest = null;
+      renderProposalHistory(review, events, selectedEventId);
+      proposalHistoryList.scrollTop = 0;
+      proposalHistoryStatus.textContent = events.length
+        ? 'Events ' + (offset + 1) + '–' + review.page.end + ' of ' + page.total + ' (oldest first).'
+        : 'No events in this history window.';
+      updateProposalHistoryControls(review);
     }).catch(function (error) {
-      proposalHistoryStatus.textContent = 'History continuation failed: ' + (error.message || String(error));
+      if (!ownsHistory()) return;
+      review.historyRequest = null;
+      review.retryOffset = offset;
+      proposalHistoryStatus.textContent = 'History unavailable: ' + (error.message || String(error));
+      updateProposalHistoryControls(review);
     });
   }
 
   function setProposalControlsEnabled(enabled) {
-    [proposalApproveBtn, proposalRejectBtn, proposalReopenBtn, proposalReviseBtn, proposalRedactNoteBtn, proposalCommentInput, proposalCommentForm.querySelector('button')].forEach(function (control) {
+    proposalFields.concat([proposalCommentInput, proposalRedactReason]).forEach(function (control) {
       control.disabled = !enabled;
     });
-    proposalReviseName.disabled = !enabled;
-    proposalReviseParent.disabled = !enabled;
-    proposalReviseNote.disabled = !enabled;
-    proposalReviseGeometry.disabled = !enabled;
-    proposalRedactReason.disabled = !enabled;
-    if (!enabled) proposalEventRedactBtn.disabled = true;
+    setProposalWriteEnabled(enabled);
   }
 
-  // proposalCorrectionGeometry reads the review form's geometry control. The
-  // field is pre-filled with the stored candidate when a thread is selected,
-  // so an untouched field still submits the boundary under review, and a real
-  // edit becomes the corrected geometry instead of a stale resubmission. A
-  // malformed or non-polygon document never reaches the server: it is refused
-  // here with a visible status, exactly like the editor's GeoJSON import.
-  function proposalCorrectionGeometry() {
-    var text = String(proposalReviseGeometry.value || '').trim();
-    if (!text) return Promise.resolve(null);
-    try {
-      var geometry = core.parseEditableGeoJSON(text);
-      proposalGeometryStatus.textContent = '';
-      return Promise.resolve(geometry);
-    } catch (error) {
-      proposalGeometryStatus.textContent = 'Geometry correction refused: ' + (error.message || String(error));
-      return Promise.reject(error);
-    }
+  function setProposalWriteEnabled(enabled) {
+    [proposalApproveBtn, proposalRejectBtn, proposalReopenBtn, proposalReviseBtn, proposalRedactNoteBtn, proposalCommentBtn].forEach(function (control) {
+      control.disabled = !enabled;
+    });
+    proposalEventRedactBtn.disabled = !enabled || !canRedactProposalEvent(proposalReview);
   }
 
   function selectProposalThread(proposal) {
-    selectedProposal = proposal;
-    expectedRevision = Number(proposal.revision || 0);
-    selectedEvent = null;
-    proposalSelectedStatus.textContent = 'Reviewing ' + proposal.proposalName + ' at revision ' + expectedRevision + ' (' + proposal.status + ').';
-    proposalReviseName.value = proposal.proposalName;
-    refreshParentOptions();
-    if (proposal.parentName) {
-      Array.prototype.some.call(proposalReviseParent.options, function (option) {
-        if (option.value === proposal.parentName) { option.selected = true; return true; }
-        return false;
-      });
-    }
-    proposalReviseNote.value = core.proposalDisplayNote(proposal);
-    proposalReviseGeometry.value = String(proposal.geometryJson || '');
+    // Object identity retires the previous view, even when reopening the same thread.
+    var review = { proposal: proposal, page: null, historyRequest: null, retryOffset: null, event: null, writing: false };
+    proposalReview = review;
+    setProposalDecisionStatus('');
     proposalGeometryStatus.textContent = '';
     proposalRedactReason.value = '';
     proposalRejectReason.value = '';
     proposalCommentInput.value = '';
+    renderProposalHistory(review, []);
+    renderSelectedProposal(review, proposal);
     setProposalControlsEnabled(true);
-    renderProposalGeometry(proposal);
-    return loadProposalHistory(proposal.proposalId);
+    return loadProposalHistory(review, 0);
   }
 
-  function renderProposalGeometry(proposal) {
+  function renderSelectedProposal(review, proposal, previousFields) {
+    var values = [proposal.proposalName, proposal.parentName || '', core.proposalDisplayNote(proposal), String(proposal.geometryJson || '')];
+    var baseline = previousFields || review.fields;
+    proposalFields.forEach(function (field, index) {
+      var value = !baseline || field.value === baseline[index] ? values[index] : field.value;
+      if (field === proposalReviseParent) refreshParentOptions(value);
+      else field.value = value;
+    });
+    review.fields = values;
+    review.proposal = proposal;
+    proposalSelectedStatus.textContent = 'Reviewing ' + proposal.proposalName + ' at revision ' + proposal.revision + ' (' + proposal.status + ').';
+    renderProposalGeometry(proposal, review.event);
+  }
+
+  function addComparisonBoundary(layer) {
+    var bounds = layer.getBounds();
+    if (!bounds.isValid()) return;
+    proposalComparisonBounds = proposalComparisonBounds ? proposalComparisonBounds.extend(bounds) : bounds;
+  }
+
+  function renderProposalGeometry(proposal, event) {
     if (!proposalLayer) proposalLayer = L.layerGroup().addTo(map);
     proposalLayer.clearLayers();
-    var geometryJson = String(proposal.geometryJson || '');
-    if (!geometryJson) {
+    proposalComparisonBounds = null;
+    approvedBoundaries.forEach(function (region) {
+      if (!region.geometryJson) return;
+      try {
+        addComparisonBoundary(L.geoJSON(core.parseEditableGeoJSON(region.geometryJson), {
+          style: { color: leafletColor('--accent', 'currentColor'), weight: 1, fillOpacity: 0.05, interactive: false },
+        }).addTo(proposalLayer));
+      } catch (_) { /* a malformed approved boundary never blocks queue review */ }
+    });
+    if (!proposal.geometryJson) {
       proposalSelectedStatus.textContent += ' No stored boundary for this thread.';
-      return;
+    } else {
+      try {
+        var proposalGeometry = core.parseEditableGeoJSON(proposal.geometryJson);
+        addComparisonBoundary(L.geoJSON(proposalGeometry, {
+          style: { color: leafletColor('--region-scope-proposal-color', leafletColor('--warning', 'currentColor')), weight: 3, fillOpacity: 0.18, interactive: false },
+        }).addTo(proposalLayer));
+      } catch (_) {
+        proposalSelectedStatus.textContent += ' Stored boundary could not be drawn.';
+      }
     }
-    try {
-      var proposalGeometry = JSON.parse(geometryJson);
-      L.geoJSON(proposalGeometry, {
-        style: { color: leafletColor('--region-scope-proposal-color', '#c05621'), weight: 3, fillOpacity: 0.18 },
-      }).addTo(proposalLayer);
-      var bounds = null;
-      approvedBoundaries.forEach(function (region) {
-        if (!region.geometryJson) return;
-        try {
-          var layer = L.geoJSON(JSON.parse(region.geometryJson), {
-            style: { color: leafletColor('--accent', 'currentColor'), weight: 1, fillOpacity: 0.05 },
-          }).addTo(proposalLayer);
-          bounds = bounds ? bounds.extend(layer.getBounds()) : layer.getBounds();
-        } catch (_) { /* a malformed approved boundary never blocks queue review */ }
-      });
-      var candidateBounds = L.geoJSON(proposalGeometry).getBounds();
-      bounds = bounds ? bounds.extend(candidateBounds) : candidateBounds;
-      if (bounds.isValid()) map.fitBounds(bounds, { padding: [20, 20] });
-    } catch (error) {
-      proposalSelectedStatus.textContent += ' Stored boundary could not be parsed: ' + (error.message || String(error));
+    renderProposalHistoryGeometry(event);
+  }
+
+  function renderProposalHistoryGeometry(event) {
+    if (proposalHistoryLayer) proposalHistoryLayer.clearLayers();
+    var bounds = proposalComparisonBounds;
+    if (!event) {
+      proposalHistoryGeometryStatus.textContent = 'Select a history event to compare its boundary.';
+    } else if (!event.snapshotGeometryJson) {
+      proposalHistoryGeometryStatus.textContent = 'No stored boundary for this event.';
+    } else {
+      try {
+        var geometry = core.parseEditableGeoJSON(event.snapshotGeometryJson);
+        if (!proposalHistoryLayer) proposalHistoryLayer = L.layerGroup().addTo(map);
+        var historical = L.geoJSON(geometry, {
+          style: { color: leafletColor('--text', 'currentColor'), dashArray: '7 5', weight: 3, fill: false, interactive: false },
+        }).addTo(proposalHistoryLayer).getBounds();
+        if (!historical.isValid()) throw new Error('Empty historical boundary.');
+        if (bounds) historical.extend(bounds);
+        bounds = historical;
+        proposalHistoryGeometryStatus.textContent = 'Historical boundary for revision ' + event.revision + ' (dashed).';
+      } catch (_) {
+        if (proposalHistoryLayer) proposalHistoryLayer.clearLayers();
+        proposalHistoryGeometryStatus.textContent = 'Historical boundary could not be drawn.';
+      }
     }
+    if (bounds) map.fitBounds(bounds, { padding: [20, 20] });
   }
 
   function setProposalDecisionStatus(message) {
     proposalDecisionStatus.textContent = message;
   }
 
+  function refreshProposalAfterWrite(review, action, body, result, submittedFields, redactedEvent) {
+    // The history endpoint returns events, not a head. The queue may no longer
+    // contain this thread (e.g. approval out of Pending), so apply the confirmed
+    // result and acknowledged fields even if the fresh queue omits it.
+    var head = result.proposalId === body.proposalId ? Object.assign({}, review.proposal, result) : null;
+    var masksHead = action === 'redact';
+    if (head && action === 'revise') {
+      head.note = body.note;
+      head.noteRedacted = false;
+      head.geometryJson = body.geometry ? JSON.stringify(body.geometry) : '';
+    }
+    // This endpoint acknowledges only the event. Masking the current submitted
+    // or revised candidate also masks its live note and advances its revision.
+    if (redactedEvent && result.redacted && result.eventId === redactedEvent.eventId &&
+      (redactedEvent.kind === 'submitted' || redactedEvent.kind === 'revision') &&
+      redactedEvent.revision === body.expectedRevision && !review.proposal.noteRedacted) {
+      if (!head) head = Object.assign({}, review.proposal, { revision: body.expectedRevision + 1 });
+      masksHead = true;
+    }
+    if (head && masksHead) {
+      head.note = '';
+      head.noteRedacted = true;
+      proposalReviseNote.value = core.proposalDisplayNote(head);
+    }
+    if (head) renderSelectedProposal(review, head, submittedFields);
+    var offset = review.historyRequest ? review.historyRequest.offset : (review.page ? review.page.offset : 0);
+    var eventId = review.event && review.event.eventId;
+    // Don't leave possibly masked text actionable or visible during a refresh.
+    renderProposalHistory(review, []);
+    return loadProposalHistory(review, offset, eventId);
+  }
+
   function postModerationAction(action, payload) {
-    if (!selectedProposal) return Promise.resolve();
-    var body = Object.assign({ proposalId: selectedProposal.proposalId, expectedRevision: expectedRevision }, payload || {});
-    return fetchJSON(core.proposalActionPath(action), {
+    var review = proposalReview;
+    if (!review || review.writing || (action === 'redact-event' && !canRedactProposalEvent(review))) return;
+    var body = Object.assign({}, payload, { proposalId: review.proposal.proposalId, expectedRevision: Number(review.proposal.revision) });
+    var redactedEvent = action === 'redact-event' ? review.event : null;
+    if (redactedEvent) body.eventId = redactedEvent.eventId;
+    var submittedFields = action === 'revise' ? proposalFields.map(function (field) { return field.value; }) : null;
+    var draft = action === 'comment' ? proposalCommentInput : (action === 'reject' ? proposalRejectReason : null);
+    var submittedDraft = draft && draft.value;
+    function ownsView() { return review === proposalReview; }
+    review.writing = true;
+    setProposalWriteEnabled(false);
+    setProposalDecisionStatus('Saving moderation action…');
+    fetchJSON(core.proposalActionPath(action), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-    }).then(function (result) {
-      // postModerationAction RESOLVES on success only; a server failure is
-      // caught below. Callers clear their draft boxes from the success path's
-      // return value, never from a bare .then(), so a rejected 409 or refused
-      // write leaves the administrator's unsaved reason/comment intact.
-      setProposalDecisionStatus(result.status ? core.proposalDecisionText(result) : 'Saved at revision ' + Number(result.revision || 0) + '.');
-      return loadProposalQueue().then(function () { return true; });
-    }).catch(function (error) {
-      setProposalDecisionStatus('Moderation failed: ' + (error.message || String(error)));
-      return false;
+    }, ownsView).then(function (result) {
+      var history;
+      if (ownsView()) {
+        if (draft && draft.value === submittedDraft) draft.value = '';
+        setProposalDecisionStatus(result.status ? core.proposalDecisionText(result) : (result.confirmation || 'Moderation saved.'));
+        history = refreshProposalAfterWrite(review, action, body, result, submittedFields, redactedEvent);
+      }
+      var queue = loadProposalQueue().then(function (page) {
+        if (!ownsView() || !page) return;
+        var fresh = (page.proposals || []).find(function (proposal) {
+          return proposal.proposalId === body.proposalId && proposal.revision >= review.proposal.revision;
+        });
+        renderSelectedProposal(review, fresh || review.proposal);
+      });
+      return Promise.all([history, queue]);
+    }, function (error) {
+      if (ownsView()) setProposalDecisionStatus('Moderation failed: ' + (error.message || String(error)));
+    }).finally(function () {
+      review.writing = false;
+      if (ownsView()) setProposalWriteEnabled(true);
     });
   }
 
@@ -1392,7 +1480,12 @@
   if (proposalQueueMoreBtn) {
     proposalQueueMoreBtn.addEventListener('click', function () {
       var nextOffset = proposalQueueWindow.shown;
-      fetchJSON(core.proposalQueuePath(proposalQueueWindow.status, nextOffset)).then(function (next) {
+      var generation = proposalQueueGeneration;
+      var status = proposalQueueWindow.status;
+      if (status !== proposalQueueFilter.value) return;
+      function ownsQueuePage() { return generation === proposalQueueGeneration && nextOffset === proposalQueueWindow.shown; }
+      fetchJSON(core.proposalQueuePath(status, nextOffset), null, ownsQueuePage).then(function (next) {
+        if (!ownsQueuePage()) return;
         (next.proposals || []).forEach(function (thread) {
           var card = document.createElement('article');
           card.className = 'proposal-thread-card' + (thread.status === 'pending' ? '' : ' is-decided');
@@ -1411,17 +1504,27 @@
           proposalQueueList.appendChild(card);
         });
         proposalQueueWindow.shown += (next.proposals || []).length;
-        proposalQueueWindow.total = Number(next.total || 0);
         proposalQueueMoreBtn.hidden = !core.proposalQueueHasMore(next);
       }).catch(function (error) {
-        if (error.message === 'not logged in') throw error;
+        if (!ownsQueuePage() || error.message === 'not logged in') return;
         proposalQueueStatus.textContent = 'Proposal queue continuation failed: ' + (error.message || String(error));
       });
     });
   }
-  if (proposalHistoryMoreBtn) {
-    proposalHistoryMoreBtn.addEventListener('click', function () { loadMoreProposalHistory(); });
-  }
+  proposalHistoryMoreBtn.addEventListener('click', function () {
+    var review = proposalReview;
+    if (review && !review.historyRequest && review.page && review.page.hasMore) loadProposalHistory(review, review.page.end);
+  });
+  proposalHistoryBackBtn.addEventListener('click', function () {
+    var review = proposalReview;
+    if (review && !review.historyRequest && review.page && review.page.offset > 0) {
+      loadProposalHistory(review, Math.max(0, review.page.offset - review.page.limit));
+    }
+  });
+  proposalHistoryRetryBtn.addEventListener('click', function () {
+    var review = proposalReview;
+    if (review && !review.historyRequest && review.retryOffset != null) loadProposalHistory(review, review.retryOffset);
+  });
   proposalReopenBtn.addEventListener('click', function () { postModerationAction('reopen', {}); });
   proposalRejectBtn.addEventListener('click', function () {
     var reason = String(proposalRejectReason.value || '').trim();
@@ -1429,26 +1532,24 @@
       setProposalDecisionStatus('Rejection requires an administrator-written reason.');
       return;
     }
-    postModerationAction('reject', { reason: reason }).then(function (written) {
-      if (written) proposalRejectReason.value = '';
-    });
+    postModerationAction('reject', { reason: reason });
   });
   proposalReviseBtn.addEventListener('click', function () {
-    if (!selectedProposal) return;
-    // The server's revise contract is { name, parentName, note, geometry }.
-    // The old body sent a private "proposalName" alias the handler never read,
-    // and re-sent the stored geometry even after a correction, so Save
-    // correction could never actually correct. Post the real schema, with the
-    // review form's live geometry field as the candidate boundary.
-    proposalCorrectionGeometry().then(function (geometry) {
-      return postModerationAction('revise', {
-        name: core.normalize(proposalReviseName.value),
-        parentName: proposalReviseParent.value || '',
-        note: String(proposalReviseNote.value || '').trim(),
-        geometry: geometry,
-      });
-    }).catch(function (error) {
-      setProposalDecisionStatus('Geometry correction failed: ' + (error.message || String(error)));
+    if (!proposalReview || proposalReview.writing) return;
+    var text = String(proposalReviseGeometry.value || '').trim();
+    var geometry;
+    try {
+      geometry = text ? core.parseEditableGeoJSON(text) : null;
+      proposalGeometryStatus.textContent = '';
+    } catch (error) {
+      proposalGeometryStatus.textContent = 'Geometry correction refused: ' + (error.message || String(error));
+      return;
+    }
+    postModerationAction('revise', {
+      name: core.normalize(proposalReviseName.value),
+      parentName: proposalReviseParent.value || '',
+      note: String(proposalReviseNote.value || '').trim(),
+      geometry: geometry,
     });
   });
   proposalRedactNoteBtn.addEventListener('click', function () {
@@ -1460,7 +1561,7 @@
     postModerationAction('redact', { reason: reason });
   });
   proposalEventRedactBtn.addEventListener('click', function () {
-    if (!selectedProposal || !selectedEvent) return;
+    if (!proposalReview || !canRedactProposalEvent(proposalReview)) return;
     var reason = String(proposalRedactReason.value || '').trim();
     if (!reason) {
       setProposalDecisionStatus('Redaction requires an administrator-written reason.');
@@ -1468,7 +1569,7 @@
     }
     // /redact-event is the registered route (routes.go); the old
     // /event-redact path did not exist server-side.
-    postModerationAction('redact-event', { eventId: selectedEvent.eventId, reason: reason });
+    postModerationAction('redact-event', { reason: reason });
   });
   proposalCommentForm.addEventListener('submit', function (event) {
     event.preventDefault();
@@ -1477,9 +1578,7 @@
       setProposalDecisionStatus('A comment needs text before it is added.');
       return;
     }
-    postModerationAction('comment', { comment: comment }).then(function (written) {
-      if (written) proposalCommentInput.value = '';
-    });
+    postModerationAction('comment', { comment: comment });
   });
 
   loadCounties();
