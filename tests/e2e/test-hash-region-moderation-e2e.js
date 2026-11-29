@@ -79,7 +79,8 @@ async function fixture(run) {
       if (name === api && request.method === 'GET') {
         queueReads++;
         const status = url.searchParams.get('status');
-        const proposals = [...heads.values()].filter(proposal => status === 'all' || proposal.status === status);
+        const proposals = [...heads.values()].filter(proposal => status === 'all' || proposal.status === status)
+          .map(proposal => ({ ...proposal }));
         return send({ proposals, total: proposals.length, pendingCount: [...heads.values()].filter(p => p.status === 'pending').length,
           approved: approvedRegions });
       }
@@ -116,7 +117,7 @@ async function fixture(run) {
         const proposal = heads.get(body.proposalId);
         const rows = events.get(body.proposalId);
         assert.ok(proposal, 'write names a fixture thread');
-        assert.equal(body.expectedRevision, proposal.revision, 'expectedRevision must match the current candidate');
+        if (body.expectedRevision !== proposal.revision) return send({ error: 'stale revision' }, 409);
         const nextId = rows[rows.length - 1].eventId + 1;
         if (action === 'redact-event') {
           const target = rows.find(row => row.eventId === body.eventId);
@@ -147,8 +148,6 @@ async function fixture(run) {
           approvedRegions.push({ name: proposal.proposalName, geometryJson: proposal.geometryJson });
           rows.push(event(proposal, nextId, '', JSON.parse(proposal.geometryJson), 'approve'));
         } else if (action === 'redact') {
-          const target = rows.find(row => ['submitted', 'revision'].includes(row.kind) && row.revision === proposal.revision);
-          if (target) { target.redacted = true; target.note = ''; }
           rows.push(event(proposal, nextId, body.reason, JSON.parse(proposal.geometryJson), 'redaction'));
           proposal.note = '';
           proposal.noteRedacted = true;
@@ -477,15 +476,15 @@ test('a delayed head-note redaction refreshes a reopened A review without cleari
   await review(page, '#fixture-b');
   await rows(page).getByText('B-only event').waitFor();
   await review(page, '#fixture-a');
-  await rows(page).getByText('[redacted', { exact: false }).waitFor();
+  await rows(page).getByText('synthetic delayed head mask').waitFor();
   await page.locator('#proposal-comment-input').fill('A reopened draft');
   response.release();
 
-  await rows(page).getByText('[redacted', { exact: false }).waitFor();
+  await rows(page).getByText('synthetic delayed head mask').waitFor();
   await text(page, '#proposal-selected-status', 'revision 2');
   assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.');
   assert.equal(await page.locator('#proposal-comment-input').inputValue(), 'A reopened draft');
-  assert.equal(await rows(page).count(), 2, 'reopened history includes the redacted row and audit event');
+  assert.equal(await rows(page).count(), 2, 'head redaction records an audit event without masking historical submitted text');
 }));
 
 test('a redaction supersedes an in-flight stale history snapshot', { timeout: 20000 }, () => fixture(async h => {
@@ -532,7 +531,7 @@ test('an older redaction completion preserves a newer corrected head and current
   await queueRead;
   await review(page, '#fixture-b');
   await review(page, '#fixture-a');
-  await text(page, '#proposal-selected-status', 'revision 2');
+  await page.waitForFunction(() => document.querySelector('#proposal-selected-status').textContent.includes('revision 2'));
   await rows(page).getByText('[redacted', { exact: false }).waitFor();
   await page.locator('#proposal-revise-note').fill('newer correction note');
   await page.locator('#proposal-revise-btn').click();
@@ -551,4 +550,48 @@ test('an older redaction completion preserves a newer corrected head and current
   assert.equal((await page.locator('#proposal-selected-status').textContent()).includes('revision 3'), true);
   assert.equal(await page.locator('#proposal-comment-input').inputValue(), 'newer unsaved draft');
   assert.equal(await page.locator('#proposal-decision-status').textContent(), currentStatus);
+}));
+
+test('confirmed head redaction scrubs reopened stale cards before a delayed queue refresh', { timeout: 20000 }, () => fixture(async h => {
+  const { page, a, events } = h;
+  Object.assign(events.get(11)[0], { kind: 'submitted', note: a.note });
+  await review(page, '#fixture-a');
+  await rows(page).getByText(a.note).waitFor();
+  const response = h.gate('redact:response');
+  await page.locator('#proposal-redact-reason').fill('synthetic head mask');
+  await page.locator('#proposal-redact-note-btn').click();
+  await response.entered; // server has masked the head and advanced to r2
+  await review(page, '#fixture-b');
+  await review(page, '#fixture-a'); // its already-rendered queue card still has r1/raw text
+  assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.',
+    'reopening from a stale card must not restore confirmed head text');
+  response.release();
+  await text(page, '#proposal-selected-status', 'revision 2');
+}));
+
+test('confirmed head redaction scrubs an active comment view and stale comment conflicts', { timeout: 20000 }, () => fixture(async h => {
+  const { page, a, events, writes } = h;
+  Object.assign(events.get(11)[0], { kind: 'submitted', note: a.note });
+  await review(page, '#fixture-a');
+  await rows(page).getByText(a.note).waitFor();
+  const mask = h.gate('redact:response');
+  await page.locator('#proposal-redact-reason').fill('synthetic head mask');
+  await page.locator('#proposal-redact-note-btn').click();
+  await mask.entered;
+  await review(page, '#fixture-b');
+  await review(page, '#fixture-a');
+  await page.locator('#proposal-comment-input').fill('pending stale comment');
+  const comment = h.gate('comment');
+  await page.locator('#proposal-comment-form button').click();
+  await comment.entered;
+  mask.release();
+  await text(page, '#proposal-selected-status', 'revision 2');
+  assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.',
+    'the confirmed head mask applies while a comment write owns the controls');
+  assert.equal(await page.locator('#proposal-comment-input').inputValue(), 'pending stale comment',
+    'the active comment draft remains owned by its write');
+  comment.release();
+  await text(page, '#proposal-decision-status', 'Moderation failed: stale revision');
+  assert.equal(await page.locator('#proposal-revise-note').inputValue(), 'Note redacted.');
+  assert.deepEqual(writes.map(write => write.action), ['redact', 'comment']);
 }));
